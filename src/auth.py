@@ -1,13 +1,31 @@
-"""OAuth 2.1 JWT authentication middleware for MCP Server."""
+"""JWT authentication for the MyTaskly MCP Server.
+
+Two kinds of bearer tokens are accepted, and every code path (the HTTP auth
+middleware and the per-tool check) validates them with the same rules
+implemented in ``decode_mcp_token``:
+
+- HS256 tokens minted by the MyTaskly backend (``create_mcp_jwt``): signed with
+  JWT_SECRET_KEY (backend MCP_JWT_SECRET), ``iss`` = JWT_ISSUER and
+  ``aud`` = MCP_AUDIENCE.
+- RS256 tokens issued by this server's OAuth 2.1 flow (claude.ai, Claude Code,
+  Cursor): signed with the in-process RSA key, ``iss`` = MCP_SERVER_URL and
+  ``aud`` = the resource URL the client asked for (MCP_SERVER_URL or a path below it).
+
+``sub`` must be the numeric MyTaskly user id; ``exp``, ``aud`` and ``iss`` are mandatory.
+"""
+
+import logging
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
 import jwt
-import logging
-from typing import Optional
-from datetime import datetime, timezone
-from fastapi import HTTPException, Header
+from fastapi import Header, HTTPException
 from fastmcp import Context
-from fastmcp.server.dependencies import get_http_request
+from fastmcp.server.dependencies import get_access_token, get_http_request
+
 from src.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 def _www_authenticate_header() -> str:
@@ -18,252 +36,217 @@ def _www_authenticate_header() -> str:
         f'resource_metadata="{base}/.well-known/oauth-protected-resource"'
     )
 
-logger = logging.getLogger(__name__)
-
 
 class AuthenticationError(Exception):
-    """Custom exception for authentication errors."""
-    pass
+    """Raised when a bearer token is missing, malformed or not acceptable."""
+
+    def __init__(self, message: str, error_description: str = "Invalid token"):
+        super().__init__(message)
+        self.error_description = error_description
 
 
-def extract_token_from_context(ctx: Context) -> str:
-    """
-    Extract JWT token from MCP Context (SSE request headers).
+def _audience_ok(audience: Any) -> bool:
+    """Accept the backend audience or this server's resource URL (with or without a path)."""
+    base_url = settings.mcp_server_url.rstrip("/")
+    values = [audience] if isinstance(audience, str) else audience
+    if not isinstance(values, list):
+        return False
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        if (
+            value == settings.mcp_audience
+            or value.rstrip("/") == base_url
+            or value.startswith(base_url + "/")
+        ):
+            return True
+    return False
 
-    This function retrieves the Authorization header from the HTTP request
-    that established the SSE connection. This is the secure way to handle
-    authentication in MCP tools - the token stays in the HTTP header and
-    is never exposed to the LLM.
 
-    Args:
-        ctx: FastMCP Context object containing request information
+def user_id_from_claims(claims: dict) -> int:
+    """Return the MyTaskly user id carried in the ``sub`` claim."""
+    sub = claims.get("sub")
+    try:
+        user_id = int(sub)
+    except (TypeError, ValueError):
+        raise AuthenticationError(f"Invalid 'sub' claim: {sub!r}", "Invalid subject")
+    if user_id <= 0:
+        raise AuthenticationError(f"Invalid 'sub' claim: {sub!r}", "Invalid subject")
+    return user_id
 
-    Returns:
-        authorization: Authorization header string "Bearer <token>"
+
+def decode_mcp_token(token: str) -> dict:
+    """Validate an MCP bearer token and return its claims.
 
     Raises:
-        HTTPException: If Authorization header is missing or invalid
+        AuthenticationError: if the token is malformed, expired, signed with the wrong
+            key/algorithm, or carries an unexpected audience, issuer or subject.
     """
     try:
-        # Use the correct method to get HTTP request
-        request = get_http_request()
-        authorization = request.headers.get("Authorization") or request.headers.get("authorization")
+        alg = jwt.get_unverified_header(token).get("alg")
+    except jwt.PyJWTError as exc:
+        raise AuthenticationError(f"Malformed token: {exc}", "Malformed token") from exc
 
-        if not authorization:
-            raise HTTPException(
-                status_code=401,
-                detail="Missing Authorization header in SSE connection",
-                headers={"WWW-Authenticate": _www_authenticate_header()}
+    base_url = settings.mcp_server_url.rstrip("/")
+    if alg == "RS256":
+        # Token issued by our own OAuth 2.1 authorization server.
+        from src.oauth import get_rsa_public_pem
+
+        key: Any = get_rsa_public_pem()
+        expected_issuer = base_url
+    elif alg == settings.jwt_algorithm:
+        # Token minted by the MyTaskly backend with the shared secret.
+        if not settings.jwt_secret_configured:
+            raise AuthenticationError(
+                "JWT_SECRET_KEY is not configured: HS256 tokens cannot be verified",
+                "Server misconfigured",
             )
+        key = settings.jwt_secret_key
+        expected_issuer = settings.jwt_issuer
+    else:
+        raise AuthenticationError(f"Unsupported token algorithm: {alg!r}", "Invalid algorithm")
 
-        return authorization
+    try:
+        claims = jwt.decode(
+            token,
+            key,
+            algorithms=[alg],
+            options={
+                "verify_signature": True,
+                "verify_exp": True,
+                # The audience is checked below: OAuth clients may send the resource
+                # URL with or without trailing slash / path.
+                "verify_aud": False,
+                "require": ["sub", "exp", "aud", "iss"],
+            },
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise AuthenticationError("Token has expired", "Token expired") from exc
+    except jwt.InvalidSignatureError as exc:
+        raise AuthenticationError("Invalid token signature", "Invalid signature") from exc
+    except jwt.MissingRequiredClaimError as exc:
+        raise AuthenticationError(str(exc), "Missing claim") from exc
+    except jwt.PyJWTError as exc:
+        raise AuthenticationError(f"Token decode error: {exc}", "Malformed token") from exc
 
+    if not _audience_ok(claims.get("aud")):
+        raise AuthenticationError(
+            f"Invalid token audience {claims.get('aud')!r}. Expected: {settings.mcp_audience}",
+            "Invalid audience",
+        )
+    if claims.get("iss") != expected_issuer:
+        raise AuthenticationError(f"Invalid issuer: {claims.get('iss')!r}", "Invalid issuer")
+
+    user_id_from_claims(claims)
+    return claims
+
+
+def extract_token_from_context(ctx: Optional[Context] = None) -> str:
+    """
+    Extract the Authorization header of the HTTP request carrying the current MCP message.
+
+    Works for both transports: the Streamable HTTP POST /sse request, or the legacy
+    SSE POST /messages/ request. The token stays in the HTTP header and is never
+    exposed to the LLM.
+
+    Raises:
+        HTTPException: If the Authorization header is missing or there is no HTTP request
+    """
+    try:
+        request = get_http_request()
     except (AttributeError, RuntimeError) as e:
-        # Context doesn't have HTTP request (e.g., stdio mode) or not in HTTP context
+        # Not running inside an HTTP request (e.g. stdio mode)
         raise HTTPException(
             status_code=401,
             detail=f"Cannot extract Authorization header from context: {str(e)}",
-            headers={"WWW-Authenticate": _www_authenticate_header()}
+            headers={"WWW-Authenticate": _www_authenticate_header()},
         )
+
+    authorization = request.headers.get("Authorization")
+    if not authorization:
+        raise HTTPException(
+            status_code=401,
+            detail="Missing Authorization header in MCP request",
+            headers={"WWW-Authenticate": _www_authenticate_header()},
+        )
+    return authorization
 
 
 def verify_jwt_token(authorization: Optional[str] = Header(None)) -> int:
     """
-    Verify JWT token and extract user_id.
-
-    This implements OAuth 2.1 Resource Server token validation.
-    The MCP server acts as a Resource Server, validating tokens
-    issued by the FastAPI Authorization Server.
-
-    Args:
-        authorization: Authorization header with format "Bearer <token>"
-
-    Returns:
-        user_id: Integer user ID extracted from token
+    Verify a "Bearer <token>" Authorization header and return the user id.
 
     Raises:
-        HTTPException: If token is missing, invalid, or expired
+        HTTPException: 401 if the header is missing or the token is not valid
     """
     if not authorization:
         raise HTTPException(
             status_code=401,
             detail="Missing Authorization header",
-            headers={"WWW-Authenticate": _www_authenticate_header()}
+            headers={"WWW-Authenticate": _www_authenticate_header()},
         )
 
-    if not authorization.startswith("Bearer "):
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
         raise HTTPException(
             status_code=401,
             detail="Invalid Authorization header format. Expected: Bearer <token>",
-            headers={"WWW-Authenticate": _www_authenticate_header()}
+            headers={"WWW-Authenticate": _www_authenticate_header()},
         )
-
-    token = authorization.replace("Bearer ", "").strip()
 
     try:
-        # Accept multiple audiences (legacy mobile app + OAuth/Claude variants)
-        base_url = settings.mcp_server_url.rstrip("/")
-        valid_audiences = [
-            settings.mcp_audience,
-            base_url,
-            base_url + "/",
-        ]
-
-        # Detect algorithm from JWT header to choose the right key
-        try:
-            header = jwt.get_unverified_header(token)
-            alg = header.get("alg", settings.jwt_algorithm)
-        except jwt.DecodeError:
-            alg = settings.jwt_algorithm
-
-        if alg == "RS256":
-            # OAuth-issued token — verify with RSA public key
-            from src.oauth import get_rsa_public_pem
-            decode_key = get_rsa_public_pem()
-            algorithms = ["RS256"]
-        else:
-            # Legacy HS256 token from mobile app
-            decode_key = settings.jwt_secret_key
-            algorithms = [settings.jwt_algorithm]
-
-        payload = jwt.decode(
-            token,
-            decode_key,
-            algorithms=algorithms,
-            audience=valid_audiences,
-            options={
-                "verify_signature": True,
-                "verify_exp": True,
-                "verify_aud": True,
-                "require": ["sub", "aud", "exp", "iat"]
-            }
-        )
-
-        # Extract user_id from "sub" claim
-        user_id_str = payload.get("sub")
-        if not user_id_str:
-            raise AuthenticationError("Token missing 'sub' claim")
-
-        try:
-            user_id = int(user_id_str)
-        except (ValueError, TypeError):
-            raise AuthenticationError(f"Invalid 'sub' claim format: {user_id_str}")
-
-        # Validate issuer: accept both the legacy FastAPI issuer and the MCP
-        # server's own URL (used by OAuth-issued tokens).
-        if "iss" in payload:
-            valid_issuers = {
-                settings.jwt_issuer,
-                settings.mcp_server_url.rstrip("/"),
-            }
-            if payload["iss"] not in valid_issuers:
-                raise AuthenticationError(f"Invalid issuer: {payload['iss']}")
-
-        # Optional: Log successful authentication
-        logger.info(f"Authenticated user_id={user_id}")
-
-        return user_id
-
-    except jwt.ExpiredSignatureError:
+        claims = decode_mcp_token(token.strip())
+    except AuthenticationError as exc:
         raise HTTPException(
             status_code=401,
-            detail="Token has expired",
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token", error_description="Token expired"'}
+            detail=str(exc),
+            headers={
+                "WWW-Authenticate": _www_authenticate_header()
+                + f', error="invalid_token", error_description="{exc.error_description}"'
+            },
         )
 
-    except jwt.InvalidAudienceError:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Invalid token audience. Expected: {settings.mcp_audience}",
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token", error_description="Invalid audience"'}
-        )
-
-    except jwt.InvalidSignatureError:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid token signature",
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token", error_description="Invalid signature"'}
-        )
-
-    except jwt.DecodeError as e:
-        raise HTTPException(
-            status_code=401,
-            detail=f"Token decode error: {str(e)}",
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token", error_description="Malformed token"'}
-        )
-
-    except AuthenticationError as e:
-        raise HTTPException(
-            status_code=401,
-            detail=str(e),
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token"'}
-        )
-
-    except Exception as e:
-        logger.error(f"Unexpected authentication error: {e}")
-        raise HTTPException(
-            status_code=401,
-            detail="Authentication failed",
-            headers={"WWW-Authenticate": _www_authenticate_header() + ', error="invalid_token"'}
-        )
+    user_id = user_id_from_claims(claims)
+    logger.debug("Authenticated user_id=%d", user_id)
+    return user_id
 
 
-def authenticate_from_context(ctx: Context) -> int:
+def authenticate_from_context(ctx: Optional[Context] = None) -> int:
     """
-    Authenticate user from MCP Context and return user_id.
+    Return the authenticated MyTaskly user id for the current MCP request.
 
-    This is the recommended function for MCP tools using SSE transport.
-    It extracts the Authorization header from the SSE connection and
-    validates the JWT token.
-
-    Args:
-        ctx: FastMCP Context object
-
-    Returns:
-        user_id: Integer user ID extracted from validated token
+    The HTTP auth middleware has already validated the bearer token with
+    ``decode_mcp_token`` and stored it on the request, so its claims are reused.
+    If no validated token is available, the Authorization header is verified here.
 
     Raises:
         HTTPException: If authentication fails for any reason
-
-    Example usage in MCP tool:
-        ```python
-        from fastmcp import Context
-        from src.auth import authenticate_from_context
-
-        async def my_tool(ctx: Context, param1: str) -> Dict[str, Any]:
-            user_id = authenticate_from_context(ctx)
-            # ... rest of tool logic
-        ```
     """
+    access_token = get_access_token()
+    claims = getattr(access_token, "claims", None) or {}
+    if "sub" in claims:
+        try:
+            return user_id_from_claims(claims)
+        except AuthenticationError:
+            pass  # fall back to full verification below (raises a proper 401)
+
     authorization = extract_token_from_context(ctx)
     return verify_jwt_token(authorization)
 
 
 def create_test_token(user_id: int, expires_minutes: int = 30) -> str:
     """
-    Create a test JWT token for development/testing.
+    Create an HS256 MCP token like the backend's create_mcp_jwt (development/testing only).
 
     In production, tokens should ONLY be created by the FastAPI Authorization Server.
-    This function is for testing the MCP server independently.
-
-    Args:
-        user_id: User ID to encode in token
-        expires_minutes: Token expiration time in minutes
-
-    Returns:
-        JWT token string
     """
-    from datetime import timedelta
-
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "aud": settings.mcp_audience,
-        "iss": "https://api.mytasklyapp.com",
+        "iss": settings.jwt_issuer,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=expires_minutes)).timestamp()),
-        "scope": "tasks:read tasks:write categories:read categories:write notes:read notes:write"
+        "scope": "tasks:read tasks:write categories:read categories:write notes:read notes:write",
     }
-
-    token = jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
-    return token
+    return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)

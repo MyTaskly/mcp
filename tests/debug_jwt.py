@@ -10,7 +10,7 @@ print("=" * 60)
 
 # Check settings
 print(f"\nMCP Server Settings:")
-print(f"  JWT_SECRET_KEY: {settings.jwt_secret_key[:30]}...")
+print(f"  JWT_SECRET_KEY: {'configured' if settings.jwt_secret_configured else 'MISSING/placeholder'}")
 print(f"  JWT_ALGORITHM: {settings.jwt_algorithm}")
 print(f"  MCP_AUDIENCE: {settings.mcp_audience}")
 

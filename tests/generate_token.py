@@ -10,6 +10,7 @@ Usage:
 """
 
 import argparse
+import os
 import jwt
 from datetime import datetime, timezone, timedelta
 from typing import Optional
@@ -83,8 +84,8 @@ Examples:
     parser.add_argument(
         "--secret",
         type=str,
-        default="change-this-secret-key-in-production",
-        help="JWT secret key (must match MCP server config, default: from config.py)"
+        default=os.getenv("JWT_SECRET_KEY", ""),
+        help="JWT secret key (must match MCP server config, default: $JWT_SECRET_KEY)"
     )
 
     parser.add_argument(
@@ -123,6 +124,8 @@ Examples:
     )
 
     args = parser.parse_args()
+    if not args.secret:
+        parser.error("set JWT_SECRET_KEY or pass --secret")
 
     # Generate token
     token = generate_jwt_token(

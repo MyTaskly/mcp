@@ -1,17 +1,22 @@
-"""Test script to verify JWT token generation and decoding."""
+"""Manual script to verify JWT token generation and decoding (not a pytest test).
 
+Usage:
+    JWT_SECRET_KEY=... python tests/decode_token.py [token]
+"""
+
+import os
 import sys
 import jwt
 from datetime import datetime, timezone, timedelta
 
-# Default values matching config.py
-SECRET_KEY = "change-this-secret-key-in-production"
+# Must match the MCP server's JWT_SECRET_KEY (backend MCP_JWT_SECRET)
+SECRET_KEY = os.getenv("JWT_SECRET_KEY", "")
 ALGORITHM = "HS256"
 AUDIENCE = "mcp://mytaskly-mcp-server"
 ISSUER = "https://api.mytasklyapp.com"
 
 
-def test_token(token_string: str):
+def check_token(token_string: str):
     """Test decoding a JWT token."""
     print("=" * 70)
     print("JWT TOKEN DECODE TEST")
@@ -140,7 +145,7 @@ def generate_and_test_token(user_id: int = 123):
     print()
 
     # Test it
-    return test_token(token)
+    return check_token(token)
 
 
 if __name__ == "__main__":
@@ -152,7 +157,7 @@ if __name__ == "__main__":
         if token.startswith("Bearer "):
             token = token[7:]
 
-        success = test_token(token)
+        success = check_token(token)
     else:
         # Generate and test a new token
         print("No token provided, generating a new one...\n")

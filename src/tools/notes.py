@@ -1,9 +1,34 @@
 """MCP tools for note management."""
 
+import re
 from typing import Dict, Any, Optional
 from fastmcp import Context
 from src.auth import authenticate_from_context
 from src.client import note_client
+
+# Palette dell'app: nomi (italiano/inglese) → colore hex accettato dal backend
+_NOTE_COLORS = {
+    "giallo": "#FFEB3B", "gialla": "#FFEB3B", "yellow": "#FFEB3B",
+    "arancione": "#FF9800", "arancio": "#FF9800", "orange": "#FF9800",
+    "verde": "#4CAF50", "green": "#4CAF50",
+    "blu": "#2196F3", "azzurro": "#2196F3", "azzurra": "#2196F3", "blue": "#2196F3",
+    "rosa": "#E91E63", "pink": "#E91E63",
+    "viola": "#9C27B0", "purple": "#9C27B0", "violet": "#9C27B0",
+}
+_HEX_COLOR = re.compile(r"^#?([0-9A-Fa-f]{6})$")
+_COLOR_HELP = (
+    'Colori disponibili: "#FFEB3B" giallo, "#FF9800" arancione, "#4CAF50" verde, '
+    '"#2196F3" blu, "#E91E63" rosa, "#9C27B0" viola (o qualsiasi hex #RRGGBB).'
+)
+
+
+def _normalize_color(value: str) -> Optional[str]:
+    """Restituisce il colore come "#RRGGBB" (accetta anche i nomi della palette), None se non valido."""
+    value = (value or "").strip()
+    match = _HEX_COLOR.match(value)
+    if match:
+        return "#" + match.group(1).upper()
+    return _NOTE_COLORS.get(value.lower())
 
 
 async def get_notes(ctx: Context) -> Dict[str, Any]:
@@ -26,6 +51,9 @@ async def get_notes(ctx: Context) -> Dict[str, Any]:
     user_id = authenticate_from_context(ctx)
     notes = await note_client.get_notes(user_id)
 
+    for note in notes:
+        note.pop("user_id", None)
+
     return {
         "notes": notes,
         "total": len(notes)
@@ -45,7 +73,7 @@ async def create_note(
 
     Parameters:
     - title: Testo completo della nota (obbligatorio, lunghezza illimitata)
-    - color: Colore hex (default: "#FFEB3B" giallo)
+    - color: Colore hex (default: "#FFEB3B" giallo) oppure il nome di un colore della palette
       Disponibili: "#FFEB3B" giallo, "#FF9800" arancione, "#4CAF50" verde, "#2196F3" blu, "#E91E63" rosa, "#9C27B0" viola
     - position_x: Posizione X nel canvas (default: "0")
     - position_y: Posizione Y nel canvas (default: "0")
@@ -58,6 +86,11 @@ async def create_note(
     - create_note(title="Lista spesa:\\n- Pane\\n- Latte\\n- Uova")
     """
     user_id = authenticate_from_context(ctx)
+
+    normalized_color = _normalize_color(color)
+    if normalized_color is None:
+        return {"success": False, "message": f"Colore non valido: {color!r}. {_COLOR_HELP}"}
+    color = normalized_color
 
     note = await note_client.create_note(
         user_id=user_id,
@@ -98,7 +131,24 @@ async def update_note(
     """
     user_id = authenticate_from_context(ctx)
 
-    await note_client.update_note(
+    if title is None and position_x is None and position_y is None and color is None:
+        return {
+            "success": False,
+            "note_id": note_id,
+            "message": "Nessun campo da aggiornare: specifica title, color o posizione."
+        }
+
+    if color is not None:
+        normalized_color = _normalize_color(color)
+        if normalized_color is None:
+            return {
+                "success": False,
+                "note_id": note_id,
+                "message": f"Colore non valido: {color!r}. {_COLOR_HELP}"
+            }
+        color = normalized_color
+
+    result = await note_client.update_note(
         user_id=user_id,
         note_id=note_id,
         title=title,
@@ -107,7 +157,7 @@ async def update_note(
         color=color
     )
 
-    return {"success": True, "note_id": note_id}
+    return {"success": True, "note_id": note_id, "updated_fields": result["updated_fields"]}
 
 
 async def delete_note(ctx: Context, note_id: int) -> Dict[str, Any]:
