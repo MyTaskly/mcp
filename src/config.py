@@ -1,7 +1,6 @@
 """Configuration management for MyTaskly MCP Server."""
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing import Optional
 
 
 class Settings(BaseSettings):
@@ -9,10 +8,12 @@ class Settings(BaseSettings):
 
     # FastAPI Server Configuration
     fastapi_base_url: str = "http://localhost:8080"
-    fastapi_api_key: str = "test_api_key_123"
+    fastapi_api_key: str = ""
 
-    # JWT Configuration (MUST match FastAPI server)
-    jwt_secret_key: str = "change-this-secret-key-in-production"
+    # Inbound MCP signing key. Unset disables legacy HS256 authentication.
+    jwt_secret_key: str = ""
+    # FastAPI access-token key. Falls back to the inbound key for older configurations.
+    fastapi_jwt_secret_key: str = ""
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "https://api.mytasklyapp.com"
     mcp_audience: str = "mcp://mytaskly-mcp-server"
@@ -30,7 +31,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
-        case_sensitive=False
+        case_sensitive=False,
+        extra="ignore",
     )
 
 

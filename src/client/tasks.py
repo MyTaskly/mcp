@@ -81,9 +81,9 @@ class TaskClient(BaseClient):
         if category_id is not None:
             params["category_id"] = category_id
         if priority is not None:
-            params["priority"] = priority
+            params["priority"] = _normalize_priority(priority)
         if status is not None:
-            params["status"] = status
+            params["status"] = _normalize_status(status)
         if task_id is not None:
             params["task_id"] = task_id
 

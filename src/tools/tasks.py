@@ -68,7 +68,8 @@ async def update_task(
     end_time: Optional[str] = None,
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
-    status: Optional[str] = None
+    status: Optional[str] = None,
+    start_time: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Modifica un task esistente tramite il suo ID. Specifica solo i campi da aggiornare.
 
@@ -80,6 +81,7 @@ async def update_task(
     - title: Nuovo titolo (max 100 caratteri, opzionale)
     - description: Nuova descrizione con dettagli aggiuntivi (opzionale)
     - end_time: Scadenza in timezone locale dell'utente — formato "YYYY-MM-DD HH:MM:SS" (opzionale)
+    - start_time: Inizio in timezone locale dell'utente, stesso formato (opzionale)
     - duration_minutes: Durata in minuti, range 1-10080 (opzionale)
     - priority: "Alta", "Media" o "Bassa" — solo valori italiani esatti (opzionale)
     - status: "In sospeso", "Completato" o "Annullato" — solo valori italiani esatti (opzionale)
@@ -96,6 +98,7 @@ async def update_task(
         task_id=task_id,
         title=title,
         description=description,
+        start_time=start_time,
         end_time=end_time,
         duration_minutes=duration_minutes,
         priority=priority,
@@ -171,7 +174,7 @@ async def get_overdue_tasks(ctx: Context) -> Dict[str, Any]:
             if end_time.tzinfo is None:
                 end_time = end_time.replace(tzinfo=timezone.utc)
 
-            if end_time < now and task.get("status") != "Completato":
+            if end_time < now and task.get("status") == "In sospeso":
                 task["days_overdue"] = (now - end_time).days
                 task["end_time_dt"] = end_time
                 overdue.append(task)
@@ -218,7 +221,11 @@ async def get_upcoming_tasks(
 
     all_tasks = await task_client.get_tasks(user_id)
     now = datetime.now(timezone.utc)
-    future_cutoff = now.replace(hour=23, minute=59, second=59) + timedelta(days=days) if days is not None else None
+    if days is not None and not 0 <= days <= 3660:
+        raise ValueError('days must be between 0 and 3660')
+    if limit is not None and limit < 1:
+        raise ValueError('limit must be at least 1')
+    future_cutoff = (now + timedelta(days=days + 1)).replace(hour=0, minute=0, second=0, microsecond=0) if days is not None else None
 
     upcoming = []
     for task in all_tasks:
@@ -231,9 +238,9 @@ async def get_upcoming_tasks(
             if end_time.tzinfo is None:
                 end_time = end_time.replace(tzinfo=timezone.utc)
 
-            if end_time <= now or task.get("status") == "Completato":
+            if end_time <= now or task.get("status") != "In sospeso":
                 continue
-            if future_cutoff is not None and end_time > future_cutoff:
+            if future_cutoff is not None and end_time >= future_cutoff:
                 continue
 
             task["days_until_due"] = (end_time - now).days
@@ -265,7 +272,8 @@ async def add_task(
     end_time: Optional[str] = None,
     duration_minutes: Optional[int] = None,
     description: Optional[str] = None,
-    priority: str = "Bassa"
+    priority: str = "Bassa",
+    start_time: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Crea un nuovo task. La categoria deve esistere — restituisce errore con suggerimenti se non trovata.
 
@@ -274,6 +282,7 @@ async def add_task(
       Buono: "Riunione Vicenza" | Cattivo: "Riunione di lavoro importante a Vicenza il pomeriggio"
     - category_name: Nome categoria esistente (default: "Generale") — non crea categorie automaticamente
     - end_time: Scadenza in timezone locale — formato "YYYY-MM-DD HH:MM:SS", includi ora appropriata al contesto
+    - start_time: Inizio in timezone locale, stesso formato (opzionale)
     - duration_minutes: Durata prevista in minuti, range 1-10080 (opzionale)
     - description: Tutti i dettagli, contesto e note aggiuntive (opzionale)
     - priority: "Alta", "Media" o "Bassa" — deduci dal contesto (default: "Bassa")
@@ -329,6 +338,7 @@ async def add_task(
             user_id=user_id,
             title=title,
             category_id=category_id,
+            start_time=start_time,
             end_time=end_time,
             duration_minutes=duration_minutes,
             description=description,
@@ -340,13 +350,8 @@ async def add_task(
             "task_id": result.get("task_id"),
             "category_used": category_used
         }
-    except Exception as e:
-        error_msg = str(e)
-        return {
-            "success": False,
-            "message": f"Failed to create task: {error_msg}",
-            "error": error_msg
-        }
+    except ValueError:
+        return {"success": False, "message": "Invalid task values. Verify the date, duration and priority."}
 
 
 async def show_tasks_to_user(

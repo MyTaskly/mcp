@@ -18,7 +18,10 @@ import secrets
 import uuid
 import os
 import logging
+import re
 from datetime import datetime, timezone, timedelta
+from html import escape
+from urllib.parse import urlencode, urlsplit
 from typing import Optional
 
 import httpx
@@ -39,6 +42,12 @@ _CORS_HEADERS = {
 }
 
 logger = logging.getLogger(__name__)
+_LOGIN_HEADERS = {
+    'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
+    'Content-Security-Policy': "frame-ancestors 'none'; base-uri 'none'",
+}
+_PKCE_CHALLENGE = re.compile(r'[A-Za-z0-9_-]{43}')
+_PKCE_VERIFIER = re.compile(r'[A-Za-z0-9._~-]{43,128}')
 
 # ---------------------------------------------------------------------------
 # RSA key pair — generated once at startup (ephemeral; tokens expire in 1h
@@ -119,11 +128,30 @@ def _load_login_html() -> str:
 
 def _verify_pkce(code_verifier: str, code_challenge: str, method: str = "S256") -> bool:
     """Verify PKCE S256 code_verifier against the stored code_challenge."""
-    if method != "S256":
+    if method != "S256" or not _PKCE_VERIFIER.fullmatch(code_verifier):
         return False
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
     return secrets.compare_digest(computed, code_challenge)
+
+
+def _resource_allowed(resource: str) -> bool:
+    base = settings.mcp_server_url.rstrip('/')
+    return resource in {'', base, base + '/', base + '/sse', base + '/sse/'}
+
+
+def _redirect_allowed(uri: str) -> bool:
+    try:
+        parts = urlsplit(uri)
+        if parts.fragment or parts.username or parts.password or any(c.isspace() for c in uri):
+            return False
+        if parts.scheme == 'https':
+            return bool(parts.hostname)
+        if parts.scheme == 'http':
+            return parts.hostname in {'127.0.0.1', '::1', 'localhost'}
+        return parts.scheme in {'cursor', 'vscode', 'vscode-insiders', 'claude'} and bool(parts.netloc)
+    except ValueError:
+        return False
 
 
 def _issue_mcp_jwt(user_id: int, audience: str = "", expires_minutes: int = 60) -> str:
@@ -174,14 +202,7 @@ async def _authenticate_user(username: str, password: str) -> Optional[int]:
                 json={"username": username, "password": password},
             )
             if resp.status_code != 200:
-                body_preview = (resp.text or "")[:400]
-                logger.warning(
-                    "FastAPI login failed: status=%d url=%s user=%r body=%r",
-                    resp.status_code,
-                    login_url,
-                    username,
-                    body_preview,
-                )
+                logger.warning("FastAPI login failed: HTTP %d", resp.status_code)
                 return None
 
             login_json = resp.json()
@@ -207,19 +228,13 @@ async def _authenticate_user(username: str, password: str) -> Optional[int]:
                 },
             )
             if me_resp.status_code != 200:
-                body_preview = (me_resp.text or "")[:400]
-                logger.error(
-                    "FastAPI /auth/me failed: status=%d url=%s body=%r",
-                    me_resp.status_code,
-                    me_url,
-                    body_preview,
-                )
+                logger.warning("FastAPI /auth/me failed: HTTP %d", me_resp.status_code)
                 return None
 
             me_json = me_resp.json()
             user_id_str = me_json.get("id") or me_json.get("user_id")
             if not user_id_str:
-                logger.error("FastAPI /auth/me missing user id. payload=%r", me_json)
+                logger.warning("FastAPI /auth/me missing user id")
                 return None
             return int(user_id_str) if user_id_str else None
 
@@ -274,9 +289,7 @@ def _render_login(
         "{{error}}": error,
         "{{error_display}}": "flex" if error else "none",
     }
-    for placeholder, value in replacements.items():
-        html = html.replace(placeholder, value)
-    return html
+    return re.sub(r'\{\{\w+\}\}', lambda match: escape(replacements[match[0]], quote=True), html)
 
 
 # ---------------------------------------------------------------------------
@@ -348,22 +361,28 @@ async def dynamic_client_registration(request: Request) -> Response:
             headers=_CORS_HEADERS,
         )
 
-    redirect_uris = body.get("redirect_uris", [])
-    if not redirect_uris or not isinstance(redirect_uris, list):
+    redirect_uris = body.get("redirect_uris", []) if isinstance(body, dict) else []
+    if (not isinstance(redirect_uris, list) or not 1 <= len(redirect_uris) <= 20
+            or any(not isinstance(uri, str) or len(uri) > 2048 or not _redirect_allowed(uri)
+                   for uri in redirect_uris)):
         return JSONResponse(
             {"error": "invalid_request", "error_description": "redirect_uris required"},
             status_code=400,
             headers=_CORS_HEADERS,
         )
 
+    client_name = body.get("client_name", "MCP Client")
+    if (not isinstance(client_name, str) or len(client_name) > 200
+            or body.get("token_endpoint_auth_method", "none") != "none"):
+        return JSONResponse({"error": "invalid_client_metadata"}, status_code=400, headers=_CORS_HEADERS)
     client_id = str(uuid.uuid4())
     record = {
         "client_id": client_id,
-        "client_name": body.get("client_name", "MCP Client"),
+        "client_name": client_name,
         "redirect_uris": redirect_uris,
-        "grant_types": body.get("grant_types", ["authorization_code"]),
-        "response_types": body.get("response_types", ["code"]),
-        "token_endpoint_auth_method": body.get("token_endpoint_auth_method", "none"),
+        "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
     }
     _clients[client_id] = record
     logger.info("Registered new OAuth client: %s (%s)", client_id, record["client_name"])
@@ -393,11 +412,10 @@ async def authorize_get(request: Request) -> Response:
         )
 
     code_challenge = p.get("code_challenge", "")
-    if not code_challenge:
-        return JSONResponse(
-            {"error": "invalid_request", "error_description": "code_challenge required (PKCE)"},
-            status_code=400,
-        )
+    if (not _PKCE_CHALLENGE.fullmatch(code_challenge)
+            or p.get("code_challenge_method", "S256") != "S256"
+            or not _resource_allowed(p.get("resource", ""))):
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     html = _render_login(
         client_name=client["client_name"],
@@ -408,7 +426,7 @@ async def authorize_get(request: Request) -> Response:
         state=p.get("state", ""),
         resource=p.get("resource", ""),
     )
-    return HTMLResponse(html)
+    return HTMLResponse(html, headers=_LOGIN_HEADERS)
 
 
 async def authorize_post(request: Request) -> Response:
@@ -431,7 +449,8 @@ async def authorize_post(request: Request) -> Response:
         return JSONResponse({"error": "invalid_client"}, status_code=400)
     client = _clients[client_id]
 
-    if redirect_uri not in client["redirect_uris"]:
+    if (redirect_uri not in client["redirect_uris"] or code_challenge_method != "S256"
+            or not _PKCE_CHALLENGE.fullmatch(code_challenge) or not _resource_allowed(resource)):
         return JSONResponse({"error": "invalid_request"}, status_code=400)
 
     # --- Authenticate ---
@@ -447,7 +466,7 @@ async def authorize_post(request: Request) -> Response:
             resource=resource,
             error="Credenziali non valide. Controlla username e password.",
         )
-        return HTMLResponse(html, status_code=401)
+        return HTMLResponse(html, status_code=401, headers=_LOGIN_HEADERS)
 
     # --- Issue authorization code ---
     _purge_expired_codes()
@@ -463,12 +482,13 @@ async def authorize_post(request: Request) -> Response:
     }
 
     sep = "&" if "?" in redirect_uri else "?"
-    location = f"{redirect_uri}{sep}code={code}"
+    params = {"code": code}
     if state:
-        location += f"&state={state}"
+        params["state"] = state
+    location = f"{redirect_uri}{sep}{urlencode(params)}"
 
     logger.info("Auth code issued for user_id=%d, client=%s", user_id, client_id)
-    return RedirectResponse(location, status_code=302)
+    return RedirectResponse(location, status_code=302, headers={"Cache-Control": "no-store"})
 
 
 async def token_endpoint(request: Request) -> Response:
@@ -546,28 +566,7 @@ async def token_endpoint(request: Request) -> Response:
     # so that Claude's client-side aud validation passes without normalization.
     # Fall back to mcp_server_url if resource was not sent (e.g. older clients).
     audience = code_data.get("resource") or settings.mcp_server_url
-    logger.info("Issuing token: user_id=%d aud=%r", user_id, audience)
     access_token = _issue_mcp_jwt(user_id, audience=audience, expires_minutes=60)
-
-    try:
-        hdr = jwt.get_unverified_header(access_token)
-        claims = jwt.decode(
-            access_token,
-            options={"verify_signature": False, "verify_exp": False, "verify_aud": False},
-        )
-        logger.info(
-            "OAuth token debug: alg=%r kid=%r iss=%r aud=%r sub=%r exp=%r",
-            hdr.get("alg"),
-            hdr.get("kid"),
-            claims.get("iss"),
-            claims.get("aud"),
-            claims.get("sub"),
-            claims.get("exp"),
-        )
-    except Exception as exc:
-        logger.warning("OAuth token debug decode failed: %s", exc)
-
-    logger.info("Access token issued for user_id=%d via OAuth flow", user_id)
     return JSONResponse(
         {
             "access_token": access_token,

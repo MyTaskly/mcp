@@ -11,10 +11,10 @@ class BaseClient:
     """Base HTTP client for communicating with MyTaskly FastAPI server."""
 
     def __init__(self):
-        self.base_url = settings.fastapi_base_url
+        self.base_url = settings.fastapi_base_url.rstrip('/')
         self.api_key = settings.fastapi_api_key
         # This secret must match the SECRET_KEY in FastAPI server for user token generation
-        self.secret_key = settings.jwt_secret_key
+        self.secret_key = settings.fastapi_jwt_secret_key or settings.jwt_secret_key
         self.timeout = 30.0
 
     async def _get_user_token(self, user_id: int) -> str:
@@ -31,11 +31,15 @@ class BaseClient:
         Returns:
             JWT token string
         """
+        if not self.secret_key:
+            raise RuntimeError('Configure the FastAPI access-token signing key')
         now = datetime.now(timezone.utc)
         payload = {
             "sub": str(user_id),
+            "sub_kind": "user_id",
             "type": "access",
-            "exp": int((now + timedelta(minutes=30)).timestamp()),
+            "iat": int(now.timestamp()),
+            "exp": int((now + timedelta(minutes=5)).timestamp()),
         }
         token = jwt.encode(payload, self.secret_key, algorithm="HS256")
         return token

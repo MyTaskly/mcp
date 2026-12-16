@@ -22,12 +22,14 @@ wheels/
 
 # Virtual Environment
 venv/
+.venv/
 env/
 ENV/
 
 # Environment variables
 .env
-.env.local
+.env.*
+!.env.example
 
 # IDE
 .vscode/
@@ -44,7 +46,3 @@ htmlcov/
 # Logs
 *.log
 logs/
-
-tests/external/test_openai_agents.py
-
-tests/external/test_category_tools.py

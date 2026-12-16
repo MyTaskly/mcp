@@ -1,8 +1,17 @@
 """Tests for authentication module."""
 
+from secrets import token_urlsafe
+
 import pytest
+from src.config import settings
 from src.auth import create_test_token, verify_jwt_token
 from fastapi import HTTPException
+
+
+@pytest.fixture(autouse=True)
+def local_key(monkeypatch):
+    monkeypatch.setattr(settings, 'jwt_secret_key', token_urlsafe(48))
+    monkeypatch.setattr(settings, 'jwt_algorithm', 'HS256')
 
 
 def test_create_test_token():

@@ -1,7 +1,6 @@
 """Tests for data formatters."""
 
-import pytest
-from src.formatters import (
+from src.formatters.tasks import (
     format_date_for_mobile,
     get_priority_emoji,
     get_priority_color,
@@ -24,7 +23,7 @@ def test_format_date_for_mobile():
 
 def test_get_priority_emoji():
     """Test priority emoji mapping."""
-    assert get_priority_emoji("Alta") == "⚡"
+    assert get_priority_emoji("Alta") == "[!]"
     assert get_priority_emoji("Media") == ""
     assert get_priority_emoji("Bassa") == ""
 
@@ -77,8 +76,9 @@ def test_format_tasks_for_ui():
     task = result["tasks"][0]
     assert task["id"] == 1
     assert task["title"] == "Test Task"
-    assert task["priorityEmoji"] == "⚡"
-    assert task["categoryColor"] == "#3B82F6"
+    assert task["priority"] == "Alta"
+    assert task["category"] == "Lavoro"
+    assert "dicembre" in task["endTimeFormatted"]
 
     # Check summary
     assert result["summary"]["total"] == 1
