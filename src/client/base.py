@@ -119,6 +119,8 @@ class BaseClient:
         now = datetime.now(timezone.utc)
         payload = {
             "sub": str(user_id),
+            # user_id esplicito: il backend non lo confonde con uno username
+            "uid": int(user_id),
             "type": "access",
             "exp": int((now + timedelta(minutes=30)).timestamp()),
         }

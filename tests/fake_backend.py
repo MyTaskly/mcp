@@ -209,6 +209,13 @@ class FakeBackend:
             for field in ("title", "description", "duration_minutes", "priority", "status"):
                 if body.get(field) is not None:
                     task[field] = body[field]
+            if body.get("category_id") is not None:
+                target = self.categories.get(body["category_id"])
+                if target is None:
+                    return _error(404, "Category not found")
+                if target["user_id"] != user_id:
+                    return _error(403, "No write access to the destination category")
+                task["category_id"] = target["category_id"]
             if body.get("end_time"):
                 task["end_time"] = self._to_utc(body["end_time"])
             return httpx.Response(200, json={"message": "Task updated successfully", "task_id": task["task_id"]})

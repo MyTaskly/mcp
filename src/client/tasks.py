@@ -150,7 +150,8 @@ class TaskClient(BaseClient):
         end_time: Optional[str] = None,
         priority: Optional[str] = None,
         status: Optional[str] = None,
-        duration_minutes: Optional[int] = None
+        duration_minutes: Optional[int] = None,
+        category_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Update an existing task.
@@ -185,6 +186,8 @@ class TaskClient(BaseClient):
             data["status"] = _normalize_status(status)
         if duration_minutes is not None:
             data["duration_minutes"] = duration_minutes
+        if category_id is not None:
+            data["category_id"] = category_id
 
         return await self._put(f"/tasks/{task_id}", token, json=data)
 

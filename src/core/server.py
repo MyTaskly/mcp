@@ -149,10 +149,17 @@ def log_tool(fn):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         params = {k: v for k, v in bound.arguments.items() if k != "ctx"}
-        logger.info(f"[TOOL] {tool_name} INPUT: {_serialize(params)}")
+        # Titoli, note e descrizioni sono dati personali: a INFO solo il nome
+        # del tool e i parametri valorizzati, il contenuto completo a DEBUG.
+        logger.info(
+            "[TOOL] %s called with %s",
+            tool_name,
+            sorted(k for k, v in params.items() if v is not None),
+        )
+        logger.debug("[TOOL] %s INPUT: %s", tool_name, _serialize(params))
         try:
             result = await fn(*args, **kwargs)
-            logger.info(f"[TOOL] {tool_name} OUTPUT: {_serialize(result)}")
+            logger.debug("[TOOL] %s OUTPUT: %s", tool_name, _serialize(result))
             return result
         except Exception as e:
             logger.error(f"[TOOL] {tool_name} ERROR: {e}")

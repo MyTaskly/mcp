@@ -103,7 +103,8 @@ async def update_task(
     end_time: Optional[str] = None,
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
-    status: Optional[str] = None
+    status: Optional[str] = None,
+    category_id: Optional[int] = None
 ) -> Dict[str, Any]:
     """Modifica un task esistente tramite il suo ID. Specifica solo i campi da aggiornare.
 
@@ -118,6 +119,7 @@ async def update_task(
     - duration_minutes: Durata in minuti, range 1-10080 (opzionale)
     - priority: "Alta", "Media" o "Bassa" — solo valori italiani esatti (opzionale)
     - status: "In sospeso", "Completato" o "Annullato" — solo valori italiani esatti (opzionale)
+    - category_id: Sposta il task in un'altra categoria — ottieni l'ID con get_my_categories() (opzionale)
 
     Example:
         User: "Sposta la riunione a domani"
@@ -133,6 +135,7 @@ async def update_task(
         "duration_minutes": duration_minutes,
         "priority": priority,
         "status": status,
+        "category_id": category_id,
     }
     updated_fields = [name for name, value in changes.items() if value is not None]
     if not updated_fields:

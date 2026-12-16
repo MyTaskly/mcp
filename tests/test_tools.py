@@ -105,6 +105,12 @@ async def test_update_and_delete_task(backend):
     assert updated == {"success": True, "task_id": task_id, "updated_fields": ["title", "status"]}
     assert backend.tasks[task_id]["status"] == "Completato"
 
+    other = backend.add_category(USER_ID, "Spostati")
+    moved = await task_tools.update_task(None, task_id=task_id, category_id=other)
+    assert moved == {"success": True, "task_id": task_id, "updated_fields": ["category_id"]}
+    assert backend.tasks[task_id]["category_id"] == other
+    assert backend.calls("PUT", f"/tasks/{task_id}")[-1]["json"] == {"category_id": other}
+
     assert await task_tools.delete_task(None, task_id=task_id) == {"success": True, "task_id": task_id}
     assert task_id not in backend.tasks
 
