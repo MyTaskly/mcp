@@ -66,28 +66,36 @@ class TaskClient(BaseClient):
         """
         Get tasks for a user with optional filters.
 
+        GET /tasks/ accepts no query filters, so the category filter uses
+        GET /tasks/by-category-id/{id} (which also covers shared categories) and the
+        other filters are applied here.
+
         Args:
             user_id: User ID to fetch tasks for
             category_id: Filter by category ID (optional)
-            priority: Filter by priority: "Alta", "Media", "Bassa" (optional)
-            status: Filter by status: "In sospeso", "Completato", "Annullato" (optional)
+            priority: Filter by priority: "Alta", "Media", "Bassa" (optional, aliases accepted)
+            status: Filter by status: "In sospeso", "Completato", "Annullato" (optional, aliases accepted)
             task_id: Get specific task by ID (optional)
 
         Returns:
             List of task dictionaries
         """
         token = await self._get_user_token(user_id)
-        params = {}
         if category_id is not None:
-            params["category_id"] = category_id
-        if priority is not None:
-            params["priority"] = priority
-        if status is not None:
-            params["status"] = status
-        if task_id is not None:
-            params["task_id"] = task_id
+            tasks = await self._get(f"/tasks/by-category-id/{category_id}", token)
+        else:
+            tasks = await self._get("/tasks/", token)
+        tasks = list(tasks or [])
 
-        return await self._get("/tasks/", token, params=params)
+        if task_id is not None:
+            tasks = [t for t in tasks if t.get("task_id") == task_id]
+        if priority is not None:
+            wanted_priority = _normalize_priority(priority)
+            tasks = [t for t in tasks if t.get("priority") == wanted_priority]
+        if status is not None:
+            wanted_status = _normalize_status(status)
+            tasks = [t for t in tasks if t.get("status") == wanted_status]
+        return tasks
 
     async def create_task(
         self,
@@ -95,7 +103,6 @@ class TaskClient(BaseClient):
         title: str,
         category_id: int,
         end_time: Optional[str] = None,
-        start_time: Optional[str] = None,
         description: Optional[str] = None,
         priority: str = "Bassa",
         duration_minutes: Optional[int] = None
@@ -103,12 +110,13 @@ class TaskClient(BaseClient):
         """
         Create a new task.
 
+        The backend always sets start_time to the creation time, so it is not sent.
+
         Args:
             user_id: User ID
             title: Task title (max 100 characters)
             category_id: Category ID (required)
-            end_time: End date/time (format: YYYY-MM-DD HH:MM:SS)
-            start_time: Start date/time (optional)
+            end_time: Due date/time in the user's local time (format: YYYY-MM-DD HH:MM:SS)
             description: Task description
             priority: "Alta", "Media", or "Bassa" (default: "Bassa")
             duration_minutes: Expected duration in minutes (optional)
@@ -122,13 +130,11 @@ class TaskClient(BaseClient):
             "title": title,
             "description": description if description else "",  # Always send description (FastAPI requires it)
             "category_id": category_id,
-            "priority": _normalize_priority(priority),
+            "priority": _normalize_priority(priority or "Bassa"),
             "status": "In sospeso"
         }
         if end_time:
             data["end_time"] = end_time
-        if start_time:
-            data["start_time"] = start_time
         if duration_minutes is not None:
             data["duration_minutes"] = duration_minutes
 
@@ -144,7 +150,8 @@ class TaskClient(BaseClient):
         end_time: Optional[str] = None,
         priority: Optional[str] = None,
         status: Optional[str] = None,
-        duration_minutes: Optional[int] = None
+        duration_minutes: Optional[int] = None,
+        category_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Update an existing task.
@@ -179,6 +186,8 @@ class TaskClient(BaseClient):
             data["status"] = _normalize_status(status)
         if duration_minutes is not None:
             data["duration_minutes"] = duration_minutes
+        if category_id is not None:
+            data["category_id"] = category_id
 
         return await self._put(f"/tasks/{task_id}", token, json=data)
 
@@ -195,20 +204,6 @@ class TaskClient(BaseClient):
         """
         token = await self._get_user_token(user_id)
         return await self._delete(f"/tasks/{task_id}", token)
-
-    async def get_task_statistics(self, user_id: int) -> Dict[str, Any]:
-        """
-        Get task statistics for a user.
-
-        Args:
-            user_id: User ID
-
-        Returns:
-            Statistics dictionary with counts by status, priority, category
-        """
-        token = await self._get_user_token(user_id)
-        return await self._get("/tasks/statistics", token)
-
 
 # Global client instance
 task_client = TaskClient()

@@ -14,12 +14,14 @@ registered on the FastMCP instance with @mcp.custom_route(...).
 
 import hashlib
 import base64
+import html
 import secrets
 import uuid
 import os
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -115,6 +117,30 @@ def _load_login_html() -> str:
     template_path = os.path.join(os.path.dirname(__file__), "templates", "login.html")
     with open(template_path, "r", encoding="utf-8") as f:
         return f.read()
+
+
+def html_escape(value: str) -> str:
+    return html.escape(value or "", quote=True)
+
+
+# Schemes that must never be accepted as OAuth redirect targets.
+_FORBIDDEN_REDIRECT_SCHEMES = {"javascript", "data", "vbscript", "file", "blob"}
+
+
+def _valid_redirect_uri(uri: object) -> bool:
+    """Accept http(s) and native-app custom schemes (e.g. cursor://), nothing dangerous."""
+    if not isinstance(uri, str) or not uri or len(uri) > 2048:
+        return False
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        return False
+    scheme = parts.scheme.lower()
+    if not scheme or scheme in _FORBIDDEN_REDIRECT_SCHEMES or "#" in uri:
+        return False
+    if scheme in ("http", "https") and not parts.netloc:
+        return False
+    return True
 
 
 def _verify_pkce(code_verifier: str, code_challenge: str, method: str = "S256") -> bool:
@@ -262,7 +288,7 @@ def _render_login(
     resource: str = "",
     error: str = "",
 ) -> str:
-    html = _load_login_html()
+    page = _load_login_html()
     replacements = {
         "{{client_name}}": client_name,
         "{{client_id}}": client_id,
@@ -275,8 +301,12 @@ def _render_login(
         "{{error_display}}": "flex" if error else "none",
     }
     for placeholder, value in replacements.items():
-        html = html.replace(placeholder, value)
-    return html
+        if placeholder != "{{error_display}}":
+            # Values come from query/form parameters and from dynamic client
+            # registration (client_name): escape them to prevent XSS on the login page.
+            value = html_escape(value)
+        page = page.replace(placeholder, value)
+    return page
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +378,13 @@ async def dynamic_client_registration(request: Request) -> Response:
             headers=_CORS_HEADERS,
         )
 
+    if not isinstance(body, dict):
+        return JSONResponse(
+            {"error": "invalid_request", "error_description": "Body must be a JSON object"},
+            status_code=400,
+            headers=_CORS_HEADERS,
+        )
+
     redirect_uris = body.get("redirect_uris", [])
     if not redirect_uris or not isinstance(redirect_uris, list):
         return JSONResponse(
@@ -355,11 +392,20 @@ async def dynamic_client_registration(request: Request) -> Response:
             status_code=400,
             headers=_CORS_HEADERS,
         )
+    if not all(_valid_redirect_uri(uri) for uri in redirect_uris):
+        return JSONResponse(
+            {
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uris must be absolute URIs without fragment",
+            },
+            status_code=400,
+            headers=_CORS_HEADERS,
+        )
 
     client_id = str(uuid.uuid4())
     record = {
         "client_id": client_id,
-        "client_name": body.get("client_name", "MCP Client"),
+        "client_name": str(body.get("client_name") or "MCP Client")[:100],
         "redirect_uris": redirect_uris,
         "grant_types": body.get("grant_types", ["authorization_code"]),
         "response_types": body.get("response_types", ["code"]),
@@ -398,8 +444,13 @@ async def authorize_get(request: Request) -> Response:
             {"error": "invalid_request", "error_description": "code_challenge required (PKCE)"},
             status_code=400,
         )
+    if p.get("code_challenge_method", "S256") != "S256":
+        return JSONResponse(
+            {"error": "invalid_request", "error_description": "only S256 code_challenge_method is supported"},
+            status_code=400,
+        )
 
-    html = _render_login(
+    page = _render_login(
         client_name=client["client_name"],
         client_id=client_id,
         redirect_uri=redirect_uri,
@@ -408,7 +459,7 @@ async def authorize_get(request: Request) -> Response:
         state=p.get("state", ""),
         resource=p.get("resource", ""),
     )
-    return HTMLResponse(html)
+    return HTMLResponse(page)
 
 
 async def authorize_post(request: Request) -> Response:
@@ -437,7 +488,7 @@ async def authorize_post(request: Request) -> Response:
     # --- Authenticate ---
     user_id = await _authenticate_user(username, password)
     if user_id is None:
-        html = _render_login(
+        page = _render_login(
             client_name=client["client_name"],
             client_id=client_id,
             redirect_uri=redirect_uri,
@@ -447,7 +498,7 @@ async def authorize_post(request: Request) -> Response:
             resource=resource,
             error="Credenziali non valide. Controlla username e password.",
         )
-        return HTMLResponse(html, status_code=401)
+        return HTMLResponse(page, status_code=401)
 
     # --- Issue authorization code ---
     _purge_expired_codes()
@@ -463,9 +514,10 @@ async def authorize_post(request: Request) -> Response:
     }
 
     sep = "&" if "?" in redirect_uri else "?"
-    location = f"{redirect_uri}{sep}code={code}"
+    query = {"code": code}
     if state:
-        location += f"&state={state}"
+        query["state"] = state
+    location = f"{redirect_uri}{sep}{urlencode(query)}"
 
     logger.info("Auth code issued for user_id=%d, client=%s", user_id, client_id)
     return RedirectResponse(location, status_code=302)

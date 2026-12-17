@@ -1,10 +1,42 @@
 """MCP tools for task management."""
 
-from typing import Dict, Any, Optional
-from datetime import datetime, timezone
+import asyncio
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
 from fastmcp import Context
 from src.auth import authenticate_from_context
-from src.client import task_client, category_client
+from src.client import BackendError, category_client, task_client, user_client
+from src.utils.dates import get_zone, local_today, parse_backend_datetime, to_local_iso
+
+# Stati che non devono comparire tra i task scaduti / in arrivo
+_CLOSED_STATUSES = {"Completato", "Annullato"}
+
+# Campi del task restituiti al modello (il backend include anche campi interni:
+# notifiche, sincronizzazione Google Calendar, user_id, ...)
+_TASK_FIELDS = (
+    "task_id",
+    "title",
+    "description",
+    "status",
+    "priority",
+    "category_id",
+    "end_time",
+    "duration_minutes",
+)
+
+
+async def _user_zone(user_id: int) -> ZoneInfo:
+    return get_zone(await user_client.get_timezone(user_id))
+
+
+def _present_task(task: Dict[str, Any], zone: ZoneInfo) -> Dict[str, Any]:
+    """Seleziona i campi utili al modello e converte end_time nel fuso dell'utente."""
+    item = {field: task.get(field) for field in _TASK_FIELDS if field in task}
+    if item.get("end_time"):
+        item["end_time"] = to_local_iso(item["end_time"], zone)
+    return item
 
 
 async def get_tasks(
@@ -26,6 +58,9 @@ async def get_tasks(
     - priority: Filtra per priorità — valori esatti: "Alta", "Media", "Bassa"
     - status: Filtra per stato — valori esatti: "In sospeso", "Completato", "Annullato"
 
+    Ogni task contiene: task_id, title, description, status, priority, category_id,
+    end_time (scadenza, ISO 8601 nel fuso orario dell'utente con offset esplicito) e duration_minutes.
+
     Quando usare:
     - Trovare task_id prima di modificare/completare/eliminare un task
     - Verificare se un task esiste
@@ -43,20 +78,20 @@ async def get_tasks(
     """
     user_id = authenticate_from_context(ctx)
 
-    # Fetch tasks from FastAPI
-    tasks = await task_client.get_tasks(user_id, category_id, priority, status, task_id)
+    tasks, zone = await asyncio.gather(
+        task_client.get_tasks(user_id, category_id, priority, status, task_id),
+        _user_zone(user_id),
+    )
 
     # Filter by title (partial, case-insensitive) client-side
     if title:
         title_lower = title.lower()
-        tasks = [t for t in tasks if title_lower in t.get("title", "").lower()]
+        tasks = [t for t in tasks if title_lower in (t.get("title") or "").lower()]
 
-    for task in tasks:
-        task.pop("user", None)
-
+    items = [_present_task(task, zone) for task in tasks]
     return {
-        "tasks": tasks,
-        "total": len(tasks)
+        "tasks": items,
+        "total": len(items)
     }
 
 
@@ -68,7 +103,8 @@ async def update_task(
     end_time: Optional[str] = None,
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
-    status: Optional[str] = None
+    status: Optional[str] = None,
+    category_id: Optional[int] = None
 ) -> Dict[str, Any]:
     """Modifica un task esistente tramite il suo ID. Specifica solo i campi da aggiornare.
 
@@ -83,6 +119,7 @@ async def update_task(
     - duration_minutes: Durata in minuti, range 1-10080 (opzionale)
     - priority: "Alta", "Media" o "Bassa" — solo valori italiani esatti (opzionale)
     - status: "In sospeso", "Completato" o "Annullato" — solo valori italiani esatti (opzionale)
+    - category_id: Sposta il task in un'altra categoria — ottieni l'ID con get_my_categories() (opzionale)
 
     Example:
         User: "Sposta la riunione a domani"
@@ -91,18 +128,32 @@ async def update_task(
     """
     user_id = authenticate_from_context(ctx)
 
-    await task_client.update_task(
-        user_id=user_id,
-        task_id=task_id,
-        title=title,
-        description=description,
-        end_time=end_time,
-        duration_minutes=duration_minutes,
-        priority=priority,
-        status=status
-    )
+    changes = {
+        "title": title,
+        "description": description,
+        "end_time": end_time,
+        "duration_minutes": duration_minutes,
+        "priority": priority,
+        "status": status,
+        "category_id": category_id,
+    }
+    updated_fields = [name for name, value in changes.items() if value is not None]
+    if not updated_fields:
+        return {
+            "success": False,
+            "task_id": task_id,
+            "message": "Nessun campo da aggiornare: specifica almeno un campo da modificare."
+        }
+    if title is not None and len(title) > 100:
+        return {
+            "success": False,
+            "task_id": task_id,
+            "message": f"Title too long ({len(title)} chars). Max 100 chars. Move details to description."
+        }
 
-    return {"success": True, "task_id": task_id}
+    await task_client.update_task(user_id=user_id, task_id=task_id, **changes)
+
+    return {"success": True, "task_id": task_id, "updated_fields": updated_fields}
 
 
 async def complete_task(ctx: Context, task_id: int) -> Dict[str, Any]:
@@ -124,11 +175,38 @@ async def complete_task(ctx: Context, task_id: int) -> Dict[str, Any]:
     return {"success": True, "task_id": task_id}
 
 
+async def delete_task(ctx: Context, task_id: int) -> Dict[str, Any]:
+    """Elimina definitivamente un task tramite il suo ID. Operazione irreversibile.
+
+    Procedura: ottieni il task_id con get_tasks() (non indovinarlo). Se più task corrispondono
+    al nome indicato dall'utente, chiedi quale intende prima di eliminare.
+
+    Parameters:
+    - task_id: ID del task da eliminare — ottienilo con get_tasks() (obbligatorio)
+
+    Quando NON usare:
+    - Per annullare un task mantenendolo nello storico → usa update_task(status="Annullato")
+    - Per segnarlo come fatto → usa complete_task()
+
+    Example:
+        User: "Elimina il task dentista"
+        → get_tasks(title="dentista") → trova task_id=7
+        → delete_task(task_id=7)
+    """
+    user_id = authenticate_from_context(ctx)
+
+    await task_client.delete_task(user_id, task_id)
+
+    return {"success": True, "task_id": task_id}
+
+
 async def get_task_stats(ctx: Context) -> Dict[str, Any]:
     """Restituisce statistiche aggregate sui task dell'utente.
 
-    Contiene conteggi per: stato (In sospeso / Completato / Annullato), priorità (Alta / Media / Bassa),
-    distribuzione per categoria, e totale complessivo dei task.
+    Contiene: totale complessivo (total), conteggi per stato (by_status: In sospeso / Completato / Annullato),
+    per priorità (by_priority: Alta / Media / Bassa), distribuzione per categoria
+    (by_category: category_id, category_name, total, pending — ordinata dalla più numerosa),
+    task in sospeso già scaduti (overdue) e percentuale di completamento (completion_rate_percent).
 
     Quando usare:
     - "Quanti task ho completato?", "Quanti task ad alta priorità ho?"
@@ -140,16 +218,58 @@ async def get_task_stats(ctx: Context) -> Dict[str, Any]:
     """
     user_id = authenticate_from_context(ctx)
 
-    stats = await task_client.get_task_statistics(user_id)
+    tasks, categories = await asyncio.gather(
+        task_client.get_tasks(user_id),
+        category_client.get_categories(user_id),
+    )
+    category_names = {c.get("category_id"): c.get("name") for c in categories}
+    now = datetime.now(timezone.utc)
 
-    return {"success": True, **stats}
+    by_status = {"In sospeso": 0, "Completato": 0, "Annullato": 0}
+    by_priority = {"Alta": 0, "Media": 0, "Bassa": 0}
+    per_category: Dict[Any, Dict[str, Any]] = {}
+    overdue = 0
+
+    for task in tasks:
+        status = task.get("status")
+        priority = task.get("priority")
+        by_status[status] = by_status.get(status, 0) + 1
+        by_priority[priority] = by_priority.get(priority, 0) + 1
+
+        category_id = task.get("category_id")
+        entry = per_category.setdefault(category_id, {
+            "category_id": category_id,
+            "category_name": category_names.get(category_id) or "Senza categoria",
+            "total": 0,
+            "pending": 0,
+        })
+        entry["total"] += 1
+        if status == "In sospeso":
+            entry["pending"] += 1
+            due = parse_backend_datetime(task.get("end_time"))
+            if due is not None and due < now:
+                overdue += 1
+
+    total = len(tasks)
+    by_category = sorted(per_category.values(), key=lambda e: (-e["total"], str(e["category_name"])))
+
+    return {
+        "success": True,
+        "total": total,
+        "by_status": by_status,
+        "by_priority": by_priority,
+        "by_category": by_category,
+        "overdue": overdue,
+        "completion_rate_percent": round(by_status["Completato"] * 100 / total, 1) if total else 0.0,
+    }
 
 
 async def get_overdue_tasks(ctx: Context) -> Dict[str, Any]:
-    """Restituisce tutti i task non completati con scadenza già passata, ordinati dal più vecchio al più recente.
+    """Restituisce i task in sospeso con scadenza già passata, ordinati dal più vecchio al più recente.
 
-    Ogni task nel risultato include il campo `days_overdue` (interi di giorni trascorsi dalla scadenza).
-    I task senza data di scadenza sono esclusi automaticamente.
+    Ogni task nel risultato include il campo `days_overdue`: giorni di calendario (nel fuso orario
+    dell'utente) trascorsi dalla scadenza — 0 se è scaduto oggi.
+    I task senza data di scadenza, completati o annullati sono esclusi automaticamente.
 
     Quando usare:
     - "Quali task ho scaduto?", "Mostra i task in ritardo", "Quali impegni ho mancato?"
@@ -157,33 +277,24 @@ async def get_overdue_tasks(ctx: Context) -> Dict[str, Any]:
     """
     user_id = authenticate_from_context(ctx)
 
-    all_tasks = await task_client.get_tasks(user_id)
+    all_tasks, zone = await asyncio.gather(task_client.get_tasks(user_id), _user_zone(user_id))
     now = datetime.now(timezone.utc)
+    today = local_today(zone, now)
 
     overdue = []
     for task in all_tasks:
-        end_time_str = task.get("end_time")
-        if not end_time_str:
+        if task.get("status") in _CLOSED_STATUSES:
             continue
-
-        try:
-            end_time = datetime.fromisoformat(end_time_str.replace('Z', '+00:00'))
-            if end_time.tzinfo is None:
-                end_time = end_time.replace(tzinfo=timezone.utc)
-
-            if end_time < now and task.get("status") != "Completato":
-                task["days_overdue"] = (now - end_time).days
-                task["end_time_dt"] = end_time
-                overdue.append(task)
-        except Exception:
+        due = parse_backend_datetime(task.get("end_time"))
+        if due is None or due >= now:
             continue
+        item = _present_task(task, zone)
+        item["days_overdue"] = (today - due.astimezone(zone).date()).days
+        overdue.append((due, item))
 
-    overdue.sort(key=lambda x: x["end_time_dt"])
-    for task in overdue:
-        del task["end_time_dt"]
-        task.pop("user", None)
-
-    return {"tasks": overdue, "total": len(overdue)}
+    overdue.sort(key=lambda pair: pair[0])
+    items = [item for _, item in overdue]
+    return {"tasks": items, "total": len(items)}
 
 
 async def get_upcoming_tasks(
@@ -191,14 +302,16 @@ async def get_upcoming_tasks(
     days: Optional[int] = None,
     limit: Optional[int] = None
 ) -> Dict[str, Any]:
-    """Restituisce i task non completati con scadenza futura, ordinati per data crescente.
+    """Restituisce i task in sospeso con scadenza futura, ordinati per data crescente.
 
     Parameters:
-    - days: Filtra entro una finestra temporale in giorni (opzionale)
+    - days: Finestra in giorni di calendario a partire da oggi (opzionale): 0 = solo oggi,
+      1 = oggi e domani, 7 = fino a 7 giorni da oggi
     - limit: Numero massimo di task da restituire (opzionale)
 
-    Ogni task nel risultato include il campo `days_until_due` (giorni interi alla scadenza).
-    I task senza data di scadenza e quelli già scaduti sono esclusi automaticamente.
+    Ogni task nel risultato include il campo `days_until_due`: giorni di calendario (nel fuso orario
+    dell'utente) alla scadenza — 0 = oggi, 1 = domani.
+    I task senza data di scadenza, già scaduti, completati o annullati sono esclusi automaticamente.
 
     Combinazioni utili:
     - nessun parametro → tutti i task futuri
@@ -208,53 +321,40 @@ async def get_upcoming_tasks(
 
     Quando usare:
     - "Qual è il prossimo task?" → limit=1
-    - "Cosa ho domani?" → days=1
+    - "Cosa ho domani?" → days=1 e considera i task con days_until_due=1
     - "Cosa scade questa settimana?" → days=7
     - "Dammi le prossime 5 scadenze" → limit=5
     """
-    from datetime import timedelta
-
     user_id = authenticate_from_context(ctx)
 
-    all_tasks = await task_client.get_tasks(user_id)
+    all_tasks, zone = await asyncio.gather(task_client.get_tasks(user_id), _user_zone(user_id))
     now = datetime.now(timezone.utc)
-    future_cutoff = now.replace(hour=23, minute=59, second=59) + timedelta(days=days) if days is not None else None
+    today = local_today(zone, now)
+    last_day = today + timedelta(days=max(days, 0)) if days is not None else None
 
     upcoming = []
     for task in all_tasks:
-        end_time_str = task.get("end_time")
-        if not end_time_str:
+        if task.get("status") in _CLOSED_STATUSES:
             continue
-
-        try:
-            end_time = datetime.fromisoformat(end_time_str.replace('Z', '+00:00'))
-            if end_time.tzinfo is None:
-                end_time = end_time.replace(tzinfo=timezone.utc)
-
-            if end_time <= now or task.get("status") == "Completato":
-                continue
-            if future_cutoff is not None and end_time > future_cutoff:
-                continue
-
-            task["days_until_due"] = (end_time - now).days
-            task["end_time_dt"] = end_time
-            upcoming.append(task)
-        except Exception:
+        due = parse_backend_datetime(task.get("end_time"))
+        if due is None or due <= now:
             continue
+        due_day = due.astimezone(zone).date()
+        if last_day is not None and due_day > last_day:
+            continue
+        item = _present_task(task, zone)
+        item["days_until_due"] = (due_day - today).days
+        upcoming.append((due, item))
 
-    upcoming.sort(key=lambda x: x["end_time_dt"])
-
+    upcoming.sort(key=lambda pair: pair[0])
+    items: List[Dict[str, Any]] = [item for _, item in upcoming]
     if limit is not None:
-        upcoming = upcoming[:limit]
-
-    for task in upcoming:
-        del task["end_time_dt"]
-        task.pop("user", None)
+        items = items[:max(limit, 0)]
 
     return {
         "success": True,
-        "tasks": upcoming,
-        "total": len(upcoming)
+        "tasks": items,
+        "total": len(items)
     }
 
 
@@ -291,6 +391,10 @@ async def add_task(
     """
     user_id = authenticate_from_context(ctx)
 
+    title = (title or "").strip()
+    if not title:
+        return {"success": False, "message": "Title is required."}
+
     # Validate title length
     if len(title) > 100:
         return {
@@ -300,16 +404,16 @@ async def add_task(
             "max_length": 100
         }
 
-    # Get all categories to find the category_id
     try:
+        # Get all categories to find the category_id
         categories = await category_client.get_categories(user_id)
 
-        # Find category by name
+        # Find category by name (case-insensitive)
         category_id = None
-        category_used = category_name or "Generale"
+        category_used = (category_name or "Generale").strip()
 
         for cat in categories:
-            if cat["name"].lower() == category_used.lower():
+            if (cat.get("name") or "").lower() == category_used.lower():
                 category_id = cat["category_id"]
                 category_used = cat["name"]  # Use exact name from database
                 break
@@ -337,15 +441,14 @@ async def add_task(
 
         return {
             "success": True,
-            "task_id": result.get("task_id"),
+            "task_id": (result or {}).get("task_id"),
             "category_used": category_used
         }
-    except Exception as e:
-        error_msg = str(e)
+    except BackendError as e:
         return {
             "success": False,
-            "message": f"Failed to create task: {error_msg}",
-            "error": error_msg
+            "message": f"Failed to create task: {e}",
+            "error": str(e)
         }
 
 

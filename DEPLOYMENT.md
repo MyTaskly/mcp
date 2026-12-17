@@ -114,11 +114,13 @@ The [railway.toml](./railway.toml) configures:
 |----------|----------|-------------|---------|
 | `FASTAPI_BASE_URL` | ✅ Yes | FastAPI backend URL | `https://api.mytaskly.com` |
 | `FASTAPI_API_KEY` | ✅ Yes | API key for FastAPI | `your_api_key` |
-| `JWT_SECRET_KEY` | ✅ Yes | JWT signing key (must match FastAPI) | `your_secret_key` |
-| `JWT_ALGORITHM` | ✅ Yes | JWT algorithm | `HS256` |
-| `MCP_AUDIENCE` | ✅ Yes | JWT audience claim | `mytaskly-mcp` |
+| `JWT_SECRET_KEY` | ✅ Yes | Must equal the backend's `JWT_SECRET_KEY`; the server refuses to start without it | `your_secret_key` |
+| `MCP_SERVER_URL` | ✅ Yes | Public URL of this server (OAuth metadata, RS256 issuer/audience) | `https://mcp.mytasklyapp.com` |
+| `JWT_ALGORITHM` | No | Algorithm of backend-issued MCP tokens | `HS256` |
+| `MCP_AUDIENCE` | No | `aud` of backend-issued MCP tokens | `mcp://mytaskly-mcp-server` |
+| `JWT_ISSUER` | No | `iss` of backend-issued MCP tokens | `https://api.mytasklyapp.com` |
 | `MCP_SERVER_NAME` | No | Server name | `MyTaskly-MCP` |
-| `MCP_SERVER_VERSION` | No | Version | `2.0.0` |
+| `MCP_SERVER_VERSION` | No | Version | `0.1.1` |
 | `LOG_LEVEL` | No | Logging level | `INFO` |
 | `PORT` | Auto | Server port (Railway sets this) | `8000` |
 
@@ -126,14 +128,16 @@ The [railway.toml](./railway.toml) configures:
 
 ### Critical: JWT Secret Key
 
-⚠️ **IMPORTANT**: The `JWT_SECRET_KEY` MUST be identical to your FastAPI server's `SECRET_KEY`.
+⚠️ **IMPORTANT**: The `JWT_SECRET_KEY` MUST be identical to the FastAPI server's `JWT_SECRET_KEY`
+(not its `SECRET_KEY`). The backend signs MCP tokens with `MCP_JWT_SECRET`, which defaults to
+`JWT_SECRET_KEY`: leave it unset or give it the same value.
 
 ```bash
 # On FastAPI server
-SECRET_KEY=my_super_secret_key_12345
+JWT_SECRET_KEY=<long random value>
 
 # On MCP server (Railway)
-JWT_SECRET_KEY=my_super_secret_key_12345  # Must match!
+JWT_SECRET_KEY=<the same value>  # Must match!
 ```
 
 If these don't match, JWT token validation will fail!
@@ -186,9 +190,9 @@ curl https://your-app.railway.app/health
 
 **Solution**:
 ```bash
-# Verify requirements.txt is up to date
-pip freeze > requirements.txt
-git add requirements.txt
+# The image installs from uv.lock: regenerate it after changing pyproject.toml
+uv lock
+git add pyproject.toml uv.lock
 git commit -m "Update dependencies"
 git push
 ```

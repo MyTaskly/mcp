@@ -11,36 +11,39 @@ MyTaskly-mcp/
 ├── src/
 │   ├── core/                      # Core MCP server
 │   │   ├── __init__.py
-│   │   └── server.py             # FastMCP instance & tool registration
+│   │   ├── app.py                # ASGI app: /sse -> Streamable HTTP or legacy SSE
+│   │   └── server.py             # FastMCP instance, token verifier & tool registration
 │   │
 │   ├── client/                    # HTTP client layer
 │   │   ├── __init__.py
-│   │   ├── base.py               # Base HTTP client with auth
+│   │   ├── base.py               # Shared httpx client, BackendError, user token minting
 │   │   ├── categories.py         # Category API endpoints
 │   │   ├── tasks.py              # Task API endpoints
 │   │   ├── notes.py              # Note API endpoints
+│   │   ├── users.py              # User time zone (cached)
 │   │   └── health.py             # Health check endpoint
 │   │
 │   ├── tools/                     # MCP tools (business logic)
 │   │   ├── __init__.py
-│   │   ├── categories.py         # Category tools (4 methods)
-│   │   ├── tasks.py              # Task tools (8 methods)
-│   │   ├── notes.py              # Note tools (4 methods)
-│   │   ├── meta.py               # Meta tools (3 methods)
-│   │   └── health.py             # Health check tool (1 method)
+│   │   ├── categories.py         # Category tools (6)
+│   │   ├── tasks.py              # Task tools (9)
+│   │   ├── notes.py              # Note tools (5)
+│   │   ├── meta.py               # add_multiple_tasks
+│   │   └── health.py             # Health check tool (not registered)
 │   │
 │   ├── formatters/                # Response formatters
 │   │   ├── __init__.py
 │   │   └── tasks.py              # Task formatting for React Native UI
 │   │
+│   ├── utils/dates.py             # Time zone helpers (local <-> UTC)
 │   ├── auth.py                    # JWT authentication
-│   ├── config.py                  # Configuration settings
-│   └── http_server.py            # Optional HTTP server wrapper
+│   ├── oauth.py                   # OAuth 2.1 authorization server (claude.ai, Claude Code)
+│   └── config.py                  # Configuration settings
 │
-├── tests/                         # Test suite
-├── run_server.py                  # Main entry point
+├── tests/                         # Test suite (fake backend, no services needed)
+├── main.py                        # Main entry point (uvicorn)
 ├── pyproject.toml                 # Project configuration
-└── requirements.txt               # Python dependencies
+└── uv.lock                        # Locked dependencies
 ```
 
 ## Layer Responsibilities
@@ -78,9 +81,9 @@ class TaskClient(BaseClient):
 **Example:**
 ```python
 # src/tools/tasks.py
-async def get_tasks(authorization: str, filters...) -> Dict[str, Any]:
+async def get_tasks(ctx: Context, filters...) -> Dict[str, Any]:
     """Get tasks with authentication and formatting."""
-    user_id = verify_jwt_token(authorization)  # Auth
+    user_id = authenticate_from_context(ctx)  # Auth
     tasks = await task_client.get_tasks(user_id, filters)  # HTTP call
     return format_tasks_for_ui(tasks)  # Formatting
 ```
@@ -118,52 +121,56 @@ def format_tasks_for_ui(tasks):
 - Register all tools from tools/ modules
 - Server configuration
 
-## Available Tools (20 Total)
+## Available Tools (21 Total)
 
-### Category Tools (4)
+### Category Tools (6)
 1. **get_my_categories** - Get all user categories
-2. **create_category** - Create new category
-3. **update_category** - Update category by ID
-4. **search_categories** - Search categories with fuzzy matching
+2. **create_category** - Create new category (refuses case-insensitive duplicates)
+3. **update_category** - Update category name/description by ID
+4. **delete_category** - Delete a category and all its tasks
+5. **show_categories_to_user** - Show the category list in the app UI
+6. **show_category_details** - Show one category in the app UI
 
-### Task Tools (8)
-5. **get_tasks** - Get tasks with filters (formatted for React Native)
-6. **update_task** - Update task fields
-7. **complete_task** - Quick shortcut to mark as completed
-8. **get_task_stats** - Get statistics (total, completed, by priority, etc.)
-9. **get_next_due_task** - Get N upcoming tasks
-10. **get_overdue_tasks** - Get all overdue tasks
-11. **get_upcoming_tasks** - Get tasks due in next N days
-12. **add_task** - Create new task with smart category handling
+### Task Tools (9)
+7. **get_tasks** - Get tasks with filters (id, category, priority, status, title)
+8. **add_task** - Create new task with smart category handling
+9. **update_task** - Update task fields
+10. **complete_task** - Quick shortcut to mark as completed
+11. **delete_task** - Delete a task
+12. **get_task_stats** - Statistics by status, priority and category, overdue count, completion rate
+13. **get_overdue_tasks** - Open tasks past their due date
+14. **get_upcoming_tasks** - Open tasks due in the next N days (user's calendar days)
+15. **show_tasks_to_user** - Show tasks in the app UI
 
-### Note Tools (4)
-13. **get_notes** - Get all user notes
-14. **create_note** - Create new note (post-it style)
-15. **update_note** - Update note text/position/color
-16. **delete_note** - Delete a note
+### Note Tools (5)
+16. **get_notes** - Get all user notes
+17. **create_note** - Create new note (post-it style)
+18. **update_note** - Update note text/position/color
+19. **delete_note** - Delete a note
+20. **show_notes_to_user** - Show notes in the app UI
 
-### Meta Tools (3)
-17. **get_or_create_category** - Smart category finder/creator with fuzzy matching
-18. **move_all_tasks_between_categories** - Bulk move tasks
-19. **add_multiple_tasks** - Bulk create tasks
+### Batch Tools (1)
+21. **add_multiple_tasks** - Bulk create tasks
 
-### System Tools (1)
-20. **health_check** - Check server health (no auth required)
+`health_check` exists in `src/tools/health.py` but is not registered; use `GET /health`.
 
 ## Authentication Flow
 
 ```
-1. User authenticates with frontend → receives MCP JWT token
-2. Frontend calls MCP tool with: authorization="Bearer <mcp_jwt_token>"
-3. MCP tool verifies MCP token → extracts user_id
-4. MCP client generates FastAPI JWT token for user_id
-5. MCP client calls FastAPI endpoint with FastAPI token
-6. FastAPI validates token → executes operation → returns data
-7. MCP tool formats response → returns to frontend
+1. The backend (chat/voice/Telegram) mints an MCP JWT with create_mcp_jwt(user_id)
+   (HS256, aud=mcp://mytaskly-mcp-server, iss=https://api.mytasklyapp.com);
+   claude.ai / Claude Code get an RS256 token from this server's OAuth flow instead.
+2. The MCP client sends it as "Authorization: Bearer <token>" on every request to /sse
+3. The transport verifies it once (MCPTokenVerifier) -> 401 if invalid
+4. Tools read the user id from the verified token (authenticate_from_context)
+5. The MCP client mints a short-lived backend token {"sub": user_id, "type": "access"}
+   and calls the FastAPI endpoint with it plus X-API-Key
+6. FastAPI validates the token, executes the operation and returns data
+7. The MCP tool shapes the response and returns it to the model
 ```
 
 **Two JWT Tokens:**
-- **MCP Token:** Authenticates MCP client (issued by frontend)
+- **MCP Token:** Authenticates the MCP client (issued by the backend or by the OAuth flow)
 - **FastAPI Token:** Authenticates with backend (generated by MCP client)
 
 ## Adding New Tools
@@ -182,9 +189,9 @@ async def new_operation(self, user_id: int, params...) -> Dict[str, Any]:
 
 ```python
 # src/tools/tasks.py
-async def new_tool(authorization: str, params...) -> Dict[str, Any]:
+async def new_tool(ctx: Context, params...) -> Dict[str, Any]:
     """Tool documentation here."""
-    user_id = verify_jwt_token(authorization)
+    user_id = authenticate_from_context(ctx)
     result = await task_client.new_operation(user_id, params)
     return format_response(result)
 ```
@@ -194,12 +201,8 @@ async def new_tool(authorization: str, params...) -> Dict[str, Any]:
 ```python
 # src/core/server.py
 from src.tools.tasks import new_tool
-mcp.tool()(new_tool)
+mcp.tool()(log_tool(new_tool))
 ```
-
-### 4. Update run_server.py Banner
-
-Add the new tool to the list in `print_banner()`.
 
 ## Configuration
 
@@ -207,10 +210,12 @@ Add the new tool to the list in `print_banner()`.
 ```env
 FASTAPI_BASE_URL=http://localhost:8080
 FASTAPI_API_KEY=your_api_key_here
+# Must equal the backend's JWT_SECRET_KEY (and MCP_JWT_SECRET, if the backend sets it).
 JWT_SECRET_KEY=your_mcp_jwt_secret
-MCP_AUDIENCE=mytaskly-mcp
-MCP_SERVER_NAME=MyTaskly-MCP
-MCP_SERVER_VERSION=2.0.0
+# Must match the "aud" the backend puts in MCP tokens (create_mcp_jwt).
+MCP_AUDIENCE=mcp://mytaskly-mcp-server
+JWT_ISSUER=https://api.mytasklyapp.com
+MCP_SERVER_URL=http://localhost:8000
 LOG_LEVEL=INFO
 ```
 
@@ -218,13 +223,10 @@ LOG_LEVEL=INFO
 
 ```bash
 # Install dependencies
-pip install -r requirements.txt
+uv sync --extra dev
 
-# Run MCP server (stdio mode)
-python run_server.py
-
-# Test with MCP client
-# Configure your MCP client to connect to this server
+# Run the MCP server: http://HOST:PORT/sse (Streamable HTTP and legacy SSE)
+uv run python main.py
 ```
 
 ## Testing
@@ -236,8 +238,8 @@ pytest tests/ -v
 # Run specific test module
 pytest tests/test_auth.py -v
 
-# Run with coverage
-pytest tests/ --cov=src --cov-report=html
+# Live smoke test against a running server and backend
+JWT_SECRET_KEY=... python -m tests.manual_test --user-id 1 --url http://localhost:8000/sse
 ```
 
 ## Benefits of This Architecture

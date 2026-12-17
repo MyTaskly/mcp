@@ -1,112 +1,91 @@
-"""Manual test script for MCP server."""
+"""Manual smoke test against a RUNNING MCP server and backend (not collected by pytest).
 
+It mints an MCP token like the backend's create_mcp_jwt(), connects with a real MCP
+client over both transports served on /sse (Streamable HTTP and legacy SSE) and
+creates, reads, updates and deletes a category, a task and a note.
+
+Usage:
+    JWT_SECRET_KEY=... python -m tests.manual_test --user-id 6 --url http://localhost:8001/sse
+
+The user must exist on the backend (POST /auth/register returns its user_id).
+"""
+
+import argparse
 import asyncio
-import sys
+import json
 import os
+import sys
+from datetime import datetime, timedelta, timezone
 
-# Add parent directory to path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from src.auth import create_test_token
-from src.server import get_tasks, get_categories, create_note, health_check
-from src.config import settings
+import jwt
+from fastmcp import Client
+from fastmcp.client.transports import SSETransport, StreamableHttpTransport
 
 
-async def main():
-    """Run manual tests of MCP server."""
-    print("=" * 70)
-    print("MyTaskly MCP Server - Manual Test")
-    print("=" * 70)
-    print(f"FastAPI Backend: {settings.fastapi_base_url}")
-    print(f"JWT Audience: {settings.mcp_audience}")
-    print("=" * 70)
+def mint_token(user_id: int, secret: str) -> str:
+    """Same claims as the backend's create_mcp_jwt()."""
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user_id),
+        "aud": "mcp://mytaskly-mcp-server",
+        "iss": "https://api.mytasklyapp.com",
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(hours=1)).timestamp()),
+        "scope": "tasks:read tasks:write categories:read categories:write notes:read notes:write",
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
 
-    # Test 1: Health Check (no auth)
-    print("\n1. Testing health_check (no authentication required)...")
-    try:
-        health = await health_check()
-        print(f"   OK MCP Server: {health['mcp_server']}")
-        print(f"   OK FastAPI Server: {health['fastapi_server']}")
-        print(f"   FastAPI URL: {health['fastapi_url']}")
-    except Exception as e:
-        print(f"   ERROR: {e}")
 
-    # Generate test token
-    print("\n2. Generating test JWT token for user_id=1...")
-    try:
-        token = create_test_token(user_id=1, expires_minutes=30)
-        print(f"   OK Token generated: {token[:60]}...")
-        auth_header = f"Bearer {token}"
-    except Exception as e:
-        print(f"   ERROR: {e}")
-        return
+async def call(client: Client, name: str, args: dict | None = None) -> dict:
+    result = await client.call_tool(name, args or {}, raise_on_error=False)
+    if result.is_error:
+        raise RuntimeError(f"{name} failed: {result.content[0].text}")
+    data = result.structured_content
+    print(f"   OK {name}: {json.dumps(data, ensure_ascii=False)[:160]}")
+    return data
 
-    # Test 2: Get Tasks
-    print("\n3. Testing get_tasks (with authentication)...")
-    try:
-        tasks_response = await get_tasks(authorization=auth_header)
-        print(f"   OK Response type: {tasks_response['type']}")
-        print(f"   OK Total tasks: {tasks_response['summary']['total']}")
-        print(f"   OK Pending: {tasks_response['summary']['pending']}")
-        print(f"   OK High priority: {tasks_response['summary']['high_priority']}")
-        print(f"\n   Voice Summary:")
-        print(f"      {tasks_response['voice_summary']}")
 
-        if tasks_response['tasks']:
-            print(f"\n   First task example:")
-            first_task = tasks_response['tasks'][0]
-            print(f"      - ID: {first_task['id']}")
-            print(f"      - Title: {first_task['title']}")
-            print(f"      - Category: {first_task['category']} ({first_task['categoryColor']})")
-            print(f"      - Priority: {first_task['priority']} {first_task['priorityEmoji']}")
-            print(f"      - Date: {first_task['endTimeFormatted']}")
+async def smoke(transport_name: str, transport) -> None:
+    print(f"\n== {transport_name}")
+    async with Client(transport) as client:
+        tools = await client.list_tools()
+        print(f"   {len(tools)} tools")
+        stamp = datetime.now().strftime("%H%M%S")
+        category = await call(client, "create_category", {"name": f"Smoke {transport_name} {stamp}"})
+        category_id = category["category_id"]
+        await call(client, "update_category", {"category_id": category_id, "new_description": "smoke test"})
+        due = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d 09:00:00")
+        task = await call(client, "add_task", {
+            "title": "Smoke task", "category_name": f"Smoke {transport_name} {stamp}", "end_time": due,
+        })
+        task_id = task["task_id"]
+        await call(client, "get_tasks", {"task_id": task_id})
+        await call(client, "update_task", {"task_id": task_id, "priority": "Alta"})
+        await call(client, "get_upcoming_tasks", {"days": 1})
+        await call(client, "get_task_stats")
+        note = await call(client, "create_note", {"title": "Smoke note", "color": "verde"})
+        await call(client, "update_note", {"note_id": note["note_id"], "position_x": "10", "position_y": "20"})
+        await call(client, "delete_note", {"note_id": note["note_id"]})
+        await call(client, "delete_task", {"task_id": task_id})
+        await call(client, "delete_category", {"category_id": category_id})
 
-    except Exception as e:
-        print(f"   ERROR: {e}")
 
-    # Test 3: Get Categories
-    print("\n4. Testing get_categories (with authentication)...")
-    try:
-        categories_response = await get_categories(authorization=auth_header)
-        print(f"   OK Total categories: {categories_response['total']}")
+async def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--user-id", type=int, required=True)
+    parser.add_argument("--url", default="http://localhost:8000/sse")
+    args = parser.parse_args()
 
-        if categories_response['categories']:
-            print(f"\n   Categories:")
-            for cat in categories_response['categories'][:5]:  # Show first 5
-                print(f"      - {cat['name']}: {cat.get('description', 'No description')}")
+    secret = os.getenv("JWT_SECRET_KEY")
+    if not secret:
+        parser.error("set JWT_SECRET_KEY to the backend MCP_JWT_SECRET")
+    headers = {"Authorization": f"Bearer {mint_token(args.user_id, secret)}"}
 
-    except Exception as e:
-        print(f"   ERROR: {e}")
-
-    # Test 4: Create Note
-    print("\n5. Testing create_note (with authentication)...")
-    try:
-        note_response = await create_note(
-            authorization=auth_header,
-            title="Test note from MCP server - " + str(asyncio.get_event_loop().time()),
-            color="#4CAF50"
-        )
-        print(f"   OK Note created!")
-        print(f"      - ID: {note_response['note_id']}")
-        print(f"      - Title: {note_response['title']}")
-        print(f"      - Color: {note_response['color']}")
-        print(f"      - Message: {note_response['message']}")
-
-    except Exception as e:
-        print(f"   ERROR: {e}")
-
-    # Test 5: Invalid Token
-    print("\n6. Testing with invalid token (should fail)...")
-    try:
-        await get_tasks(authorization="Bearer invalid_token_12345")
-        print(f"   ERROR Should have failed!")
-    except Exception as e:
-        print(f"   OK Correctly rejected: {str(e)[:80]}...")
-
-    print("\n" + "=" * 70)
-    print("All tests completed!")
-    print("=" * 70)
+    await smoke("streamable-http", StreamableHttpTransport(args.url, headers=headers))
+    await smoke("legacy-sse", SSETransport(args.url, headers=headers))
+    print("\nAll smoke tests passed")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

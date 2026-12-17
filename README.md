@@ -17,8 +17,8 @@
 
 ### 🔐 Enterprise-Grade Authentication
 - **OAuth 2.1 JWT** - Token-based authentication following MCP 2025 standards (RFC 8707)
-- **SSE Transport** - Server-Sent Events for HTTP-based deployment (Railway-ready)
-- **Context-Based Auth** - Token extracted automatically from SSE request headers
+- **Two HTTP transports on `/sse`** - Streamable HTTP (`POST /sse`: claude.ai, Claude Code, Cursor, openai-agents `MCPServerStreamableHttp`) and legacy SSE (`GET /sse` + `POST /messages/`: openai-agents `MCPServerSse`)
+- **Context-Based Auth** - The bearer token is validated once by the transport; tools read the user id from it
 
 ### 🚀 High-Performance Integration
 - **HTTP API Gateway** - Communicates with FastAPI backend, no direct database access
@@ -32,13 +32,15 @@
 
 ---
 
-## 🛠️ Available MCP Tools (18 Active)
+## 🛠️ Available MCP Tools (21 Active)
 
-The MCP server provides **18 active tools** organized into 3 categories. All tools require JWT authentication via SSE Authorization header.
+The MCP server provides **21 active tools** organized into 4 groups. All tools require a JWT in the `Authorization: Bearer` header.
+
+Dates are exchanged in the user's time zone (read from the backend profile, default `Europe/Rome`): `end_time` inputs like `2025-12-15 18:00:00` are local times, and outputs carry the UTC offset (`2025-12-15T18:00:00+01:00`).
 
 > Tools follow a dual pattern: `get_*` returns raw data for model reasoning, `show_*` triggers UI rendering in the mobile app.
 
-### 📋 Task Tools (8)
+### 📋 Task Tools (9)
 
 | Tool | Description |
 |------|-------------|
@@ -46,6 +48,7 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
 | `add_task` | Create a new task with smart category lookup |
 | `update_task` | Update one or more fields of an existing task |
 | `complete_task` | Quick shortcut to mark a task as completed |
+| `delete_task` | Delete a task (irreversible) |
 | `get_task_stats` | Get aggregate statistics by status, priority, and category |
 | `get_overdue_tasks` | Get all overdue pending tasks |
 | `get_upcoming_tasks` | Get tasks due in the next N days |
@@ -59,15 +62,14 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
       "task_id": 123,
       "title": "Pizza",
       "description": "Ordinare pizza margherita",
-      "end_time": "2025-12-15T18:00:00",
-      "start_time": null,
+      "end_time": "2025-12-15T18:00:00+01:00",
       "priority": "Alta",
       "status": "In sospeso",
       "category_id": 5,
       "duration_minutes": 30
     }
   ],
-  "total": 10
+  "total": 1
 }
 ```
 
@@ -104,7 +106,12 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
     "Media": 4,
     "Bassa": 3
   },
-  "by_category": { "5": 4, "3": 2 },
+  "by_category": [
+    { "category_id": 5, "category_name": "Cibo", "total": 4, "pending": 3 },
+    { "category_id": 3, "category_name": "Lavoro", "total": 5, "pending": 2 }
+  ],
+  "overdue": 1,
+  "completion_rate_percent": 33.3,
   "total": 9
 }
 ```
@@ -118,7 +125,7 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
       "title": "Consegnare report",
       "priority": "Alta",
       "status": "In sospeso",
-      "end_time": "2025-12-01T09:00:00",
+      "end_time": "2025-12-01T09:00:00+01:00",
       "days_overdue": 14
     }
   ],
@@ -140,13 +147,14 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
 
 ---
 
-### 📂 Category Tools (5)
+### 📂 Category Tools (6)
 
 | Tool | Description |
 |------|-------------|
 | `get_my_categories` | Get all user categories — for internal model use (raw data) |
 | `create_category` | Create a new category |
 | `update_category` | Update name or description of an existing category |
+| `delete_category` | Delete a category **and all its tasks** (asks for explicit confirmation) |
 | `show_categories_to_user` | Display category list in the mobile app UI |
 | `show_category_details` | Display details of a single category in the mobile app UI |
 
@@ -236,14 +244,19 @@ The MCP server provides **18 active tools** organized into 3 categories. All too
 
 ---
 
-### ⚕️ Inactive Tools (2 — commented out)
+### 📦 Batch Tools (1)
 
 | Tool | Description |
 |------|-------------|
-| `add_multiple_tasks` | Bulk create multiple tasks at once |
-| `health_check` | Check server health and connectivity (no auth required) |
+| `add_multiple_tasks` | Create several tasks in one call; reports created and failed tasks separately (used by the backend chat/voice prompts) |
 
-These tools are defined in `src/tools/` but not registered. Uncomment in `src/core/server.py` to enable.
+### ⚕️ Inactive Tools (1 — commented out)
+
+| Tool | Description |
+|------|-------------|
+| `health_check` | Check server health and connectivity |
+
+Defined in `src/tools/health.py` but not registered. For load balancers use the plain `GET /health` route instead.
 
 ---
 
@@ -284,8 +297,9 @@ Run your own local MCP server instance.
 ```bash
 git clone https://github.com/Gabry848/MyTaskly-mcp.git
 cd MyTaskly-mcp
-python -m venv venv && pip install -r requirements.txt
-cp .env.example .env && python main.py
+uv sync
+cp .env.example .env   # then set FASTAPI_API_KEY and JWT_SECRET_KEY
+uv run python main.py
 ```
 
 ---
@@ -299,17 +313,11 @@ cp .env.example .env && python main.py
 git clone https://github.com/Gabry848/MyTaskly-mcp.git
 cd MyTaskly-mcp
 
-# Create virtual environment
-python -m venv venv
+# Install dependencies (creates .venv from uv.lock; add --extra dev for the test tools)
+uv sync --extra dev
 
-# Activate virtual environment
-# Windows:
-venv\Scripts\activate
-# Linux/Mac:
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
+# Without uv:
+# python -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"
 ```
 
 #### 2. Configure Environment Variables
@@ -322,7 +330,8 @@ FASTAPI_BASE_URL=http://localhost:8080
 FASTAPI_API_KEY=your_api_key_here
 
 # ============ JWT CONFIGURATION ============
-# CRITICAL: Must match FastAPI server configuration!
+# CRITICAL: must equal the backend's JWT_SECRET_KEY (the backend signs MCP tokens with
+# MCP_JWT_SECRET, which defaults to JWT_SECRET_KEY). The server refuses to start without it.
 JWT_SECRET_KEY=your_jwt_secret_key_here
 JWT_ALGORITHM=HS256
 MCP_AUDIENCE=mcp://mytaskly-mcp-server
@@ -335,9 +344,11 @@ LOG_LEVEL=INFO
 # ============ DEPLOYMENT ============
 HOST=0.0.0.0
 PORT=8000
+# Public URL of this server (OAuth metadata and RS256 token issuer/audience)
+MCP_SERVER_URL=http://localhost:8000
 ```
 
-⚠️ **CRITICAL:** `JWT_SECRET_KEY` MUST match your FastAPI server's `SECRET_KEY` environment variable!
+⚠️ **CRITICAL:** `JWT_SECRET_KEY` MUST equal the backend's `JWT_SECRET_KEY` (not its `SECRET_KEY`), and the backend's `MCP_JWT_SECRET` must be unset or set to the same value. The same key verifies the MCP tokens minted by the backend and signs the user tokens the MCP sends back to it.
 
 #### 3. Start the MCP Server
 
@@ -345,7 +356,7 @@ PORT=8000
 python main.py
 ```
 
-The server starts in **SSE (Server-Sent Events) mode** on `http://0.0.0.0:8000`. Configure your MCP client to connect to this URL.
+The MCP endpoint is `http://0.0.0.0:8000/sse`. It speaks both Streamable HTTP (`POST /sse`) and legacy SSE (`GET /sse` + `POST /messages/`), so point any MCP client at this one URL.
 
 ---
 
@@ -461,22 +472,13 @@ print(f"Test Token: {token}")
 python -c "from src.auth import create_test_token; print(create_test_token(1))"
 ```
 
-### Manual Testing with cURL
+### Live Smoke Test
+
+With the backend and the MCP server running, this creates and deletes a category, a task and a
+note for the given user over both transports:
 
 ```bash
-# Export token to environment variable
-export MCP_TOKEN="your_token_here"
-
-# Test get_tasks (SSE endpoint)
-curl -X POST http://localhost:8000/mcp/get_tasks \
-  -H "Authorization: Bearer $MCP_TOKEN" \
-  -H "Content-Type: application/json"
-
-# Test add_task
-curl -X POST http://localhost:8000/mcp/add_task \
-  -H "Authorization: Bearer $MCP_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Comprare latte", "category_name": "Casa", "priority": "Bassa"}'
+JWT_SECRET_KEY=... uv run python -m tests.manual_test --user-id 1 --url http://localhost:8000/sse
 ```
 
 ### Automated Test Suite
@@ -488,9 +490,13 @@ python -m pytest tests/ -v
 # Run specific test file
 python -m pytest tests/test_auth.py -v
 
-# Run with coverage report
-python -m pytest tests/ --cov=src --cov-report=html
+# Opt-in end-to-end test (needs a live server, openai-agents and OPENAI_API_KEY)
+MYTASKLY_E2E=1 python -m pytest tests/external -v
 ```
+
+The unit and transport tests use an in-process fake backend (`tests/fake_backend.py`), so they need no
+running services. `tests/manual_test.py`, `decode_token.py`, `debug_jwt.py` and `generate_token.py`
+are manual scripts and are not collected by pytest.
 
 ---
 
@@ -547,6 +553,7 @@ MyTaskly-mcp/
 ├── src/
 │   ├── core/                      # Core MCP server
 │   │   ├── __init__.py
+│   │   ├── app.py                # ASGI app: routes /sse to Streamable HTTP or legacy SSE
 │   │   └── server.py             # FastMCP instance, log_tool decorator & tool registration
 │   │
 │   ├── client/                    # HTTP client layer
@@ -555,14 +562,15 @@ MyTaskly-mcp/
 │   │   ├── categories.py         # CategoryClient
 │   │   ├── tasks.py              # TaskClient (with status/priority normalization)
 │   │   ├── notes.py              # NoteClient
+│   │   ├── users.py              # UserClient (user time zone, cached)
 │   │   └── health.py             # HealthClient
 │   │
 │   ├── tools/                     # MCP tool definitions
 │   │   ├── __init__.py
-│   │   ├── categories.py         # 5 category tools
-│   │   ├── tasks.py              # 8 task tools
+│   │   ├── categories.py         # 6 category tools
+│   │   ├── tasks.py              # 9 task tools
 │   │   ├── notes.py              # 5 note tools
-│   │   ├── meta.py               # add_multiple_tasks (inactive)
+│   │   ├── meta.py               # add_multiple_tasks
 │   │   └── health.py             # health_check (inactive)
 │   │
 │   ├── formatters/                # Response formatters for React Native
@@ -571,12 +579,12 @@ MyTaskly-mcp/
 │   │
 │   ├── auth.py                    # JWT authentication (extract, verify, create_test_token)
 │   ├── config.py                  # Pydantic settings (loaded from .env)
-│   └── http_server.py            # HTTP server wrapper
+│   └── utils/dates.py             # Time zone helpers (local <-> UTC)
 │
 ├── tests/                         # Test suite
-├── main.py                        # Entry point — runs FastMCP in SSE mode
+├── main.py                        # Entry point — runs the ASGI app (both transports) with uvicorn
 ├── pyproject.toml                 # Project configuration
-├── requirements.txt               # Python dependencies
+├── uv.lock                        # Locked dependencies
 ├── ARCHITECTURE.md                # Detailed architecture documentation
 └── README.md                      # This file
 ```
@@ -655,8 +663,8 @@ ruff check src/ tests/
 # Type checking with mypy
 mypy src/
 
-# Run tests with coverage
-pytest tests/ --cov=src --cov-report=html
+# Run tests
+pytest tests/
 ```
 
 ### Common Development Tasks
@@ -666,9 +674,8 @@ pytest tests/ --cov=src --cov-report=html
 | **Run server** | `python main.py` |
 | **Generate test token** | `python -c "from src.auth import create_test_token; print(create_test_token(1))"` |
 | **Run tests** | `pytest tests/ -v` |
-| **Check coverage** | `pytest tests/ --cov=src` |
 | **Format code** | `black src/ tests/` |
-| **Install dependencies** | `pip install -r requirements.txt` |
+| **Install dependencies** | `uv sync --extra dev` |
 
 ---
 

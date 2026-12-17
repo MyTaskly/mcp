@@ -1,18 +1,33 @@
 """
 Direct validation test to ensure tasks are actually created on the server.
 
-Run: python -m pytest tests/external/test_task_creation_validation.py -v -s
+Opt-in (see tests/external/conftest.py):
+    MYTASKLY_E2E=1 MCP_E2E_URL=... MCP_JWT_SECRET=... OPENAI_API_KEY=... \
+    python -m pytest tests/external/test_task_creation_validation.py -v -s
 """
+
+import os
 
 import jwt
 import pytest
 from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
-from agents import Agent, Runner
-from agents.mcp import MCPServerSse
-from agents.model_settings import ModelSettings
+
+agents = pytest.importorskip("agents", reason="openai-agents is not installed")
+from agents import Agent, Runner  # noqa: E402
+from agents.mcp import MCPServerSse  # noqa: E402
+from agents.model_settings import ModelSettings  # noqa: E402
 
 load_dotenv()
+
+MCP_URL = os.getenv("MCP_E2E_URL", "https://mcp.mytasklyapp.com/sse")
+MCP_JWT_SECRET = os.getenv("MCP_JWT_SECRET", "")
+E2E_USER_ID = int(os.getenv("MCP_E2E_USER_ID", "2"))
+
+pytestmark = pytest.mark.skipif(
+    not (MCP_JWT_SECRET and os.getenv("OPENAI_API_KEY")),
+    reason="MCP_JWT_SECRET and OPENAI_API_KEY are required",
+)
 
 
 @pytest.mark.asyncio
@@ -24,7 +39,7 @@ async def test_task_creation_actually_works():
     confirms successful task creation, not just that it mentions "task" in response.
     """
 
-    user_id = 2
+    user_id = E2E_USER_ID
     now = datetime.now(timezone.utc)
 
     payload = {
@@ -36,15 +51,14 @@ async def test_task_creation_actually_works():
         "scope": "tasks:read tasks:write categories:read categories:write notes:read notes:write"
     }
 
-    jwt_secret = "980732h4juasdfuy98p32nbjlasdfu90o[p324jubn"
-    mcp_token = jwt.encode(payload, jwt_secret, algorithm="HS256")
+    mcp_token = jwt.encode(payload, MCP_JWT_SECRET, algorithm="HS256")
 
     print(f"\n[INFO] Testing task creation with user_id={user_id}")
 
     async with MCPServerSse(
         name="MyTasklyMCP",
         params={
-            "url": "https://mcp.mytasklyapp.com/sse",
+            "url": MCP_URL,
             "headers": {"Authorization": f"Bearer {mcp_token}"},
         },
         cache_tools_list=True,

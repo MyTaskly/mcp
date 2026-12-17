@@ -1,7 +1,7 @@
 """HTTP client for category-related endpoints."""
 
 from typing import Dict, Any, List, Optional
-from .base import BaseClient
+from .base import BackendError, BaseClient
 
 
 class CategoryClient(BaseClient):
@@ -9,20 +9,32 @@ class CategoryClient(BaseClient):
 
     async def get_categories(self, user_id: int) -> List[Dict[str, Any]]:
         """
-        Get all categories for a user.
+        Get all categories for a user (owned and shared).
 
         Args:
             user_id: User ID to fetch categories for
 
         Returns:
-            List of category dictionaries with fields:
+            List of category dictionaries with fields such as:
             - category_id: int
             - name: str
             - description: str
-            - user_id: int
+            - is_shared / owner_id / permission_level
         """
         token = await self._get_user_token(user_id)
-        return await self._get("/categories", token)
+        return list(await self._get("/categories", token) or [])
+
+    async def get_category(self, user_id: int, category_id: int) -> Dict[str, Any]:
+        """
+        Get a single category visible to the user.
+
+        Raises:
+            BackendError: 404 if the user has no category with that id
+        """
+        for category in await self.get_categories(user_id):
+            if category.get("category_id") == category_id:
+                return category
+        raise BackendError(404, f"Category {category_id} not found")
 
     async def create_category(
         self,
@@ -39,7 +51,7 @@ class CategoryClient(BaseClient):
             description: Optional category description
 
         Returns:
-            Created category dictionary
+            {"category_id": int, "status_code": 201}
         """
         token = await self._get_user_token(user_id)
         data = {"name": name}
@@ -56,7 +68,11 @@ class CategoryClient(BaseClient):
         description: Optional[str] = None
     ) -> Dict[str, Any]:
         """
-        Update an existing category.
+        Update an existing category by ID.
+
+        The backend route is PUT /categories/id/{category_id} (PUT /categories/{x}
+        expects the category *name*) and it replaces both name and description, so
+        the field that is not being changed is filled in with its current value.
 
         Args:
             user_id: User ID
@@ -65,16 +81,29 @@ class CategoryClient(BaseClient):
             description: New description (optional)
 
         Returns:
-            Updated category dictionary
+            Backend response with the updated category
+        """
+        current = await self.get_category(user_id, category_id)
+        data = {
+            "name": name if name is not None else current.get("name"),
+            "description": description if description is not None else current.get("description"),
+        }
+        token = await self._get_user_token(user_id)
+        return await self._put(f"/categories/id/{category_id}", token, json=data)
+
+    async def delete_category(self, user_id: int, category_id: int) -> Dict[str, Any]:
+        """
+        Delete a category by ID together with all its tasks (owner only).
+
+        Args:
+            user_id: User ID
+            category_id: Category ID to delete
+
+        Returns:
+            Deletion confirmation
         """
         token = await self._get_user_token(user_id)
-        data = {}
-        if name is not None:
-            data["name"] = name
-        if description is not None:
-            data["description"] = description
-
-        return await self._put(f"/categories/{category_id}", token, json=data)
+        return await self._delete(f"/categories/id/{category_id}", token)
 
 
 # Global client instance

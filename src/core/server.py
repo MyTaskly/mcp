@@ -3,11 +3,15 @@
 import json
 import logging
 import functools
+from contextlib import asynccontextmanager
 from fastmcp import FastMCP
 from fastmcp.server.auth import TokenVerifier, AccessToken
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+
+from src.auth import AuthenticationError, decode_mcp_token
+from src.client.base import aclose_http_client
 from src.config import settings
 
 logger = logging.getLogger(__name__)
@@ -20,127 +24,32 @@ logger = logging.getLogger(__name__)
 
 class MCPTokenVerifier(TokenVerifier):
     """
-    FastMCP TokenVerifier that validates JWTs issued by our OAuth server.
+    FastMCP TokenVerifier that validates the bearer tokens accepted by this server.
 
-    Supports RS256 tokens (issued via OAuth 2.1 flow for Claude/Cursor)
-    and HS256 tokens (legacy mobile-app direct access).
-
-    Uses FastMCP default resource URL behavior so WWW-Authenticate can point
-    to path-scoped protected resource metadata for /sse requests.
+    Supports RS256 tokens (issued via our OAuth 2.1 flow for Claude/Cursor) and
+    HS256 tokens minted by the MyTaskly backend (create_mcp_jwt). Validation rules
+    live in src.auth.decode_mcp_token and are shared with the per-tool check.
     """
 
     async def verify_token(self, token: str) -> AccessToken | None:
         """Validate a Bearer token and return AccessToken if valid."""
-        import jwt as pyjwt
-        from src.oauth import get_rsa_public_pem
-
         try:
-            # Peek at the algorithm without verifying to pick the right key
-            try:
-                header = pyjwt.get_unverified_header(token)
-                alg = header.get("alg", "HS256")
-            except pyjwt.DecodeError:
-                logger.debug("verify_token: cannot decode header")
-                return None
-
-            base_url = settings.mcp_server_url.rstrip("/")
-            valid_issuers = {
-                settings.jwt_issuer,
-                base_url,
-            }
-
-            if alg == "RS256":
-                decode_key = get_rsa_public_pem()
-                algorithms = ["RS256"]
-            else:
-                decode_key = settings.jwt_secret_key
-                algorithms = [settings.jwt_algorithm]
-
-            logger.info("verify_token: attempting validation with alg=%s", alg)
-
-            # Skip PyJWT audience validation: Claude may send the resource
-            # URL in many forms (with/without trailing slash, with /sse path).
-            # We do our own flexible audience check below.
-            payload = pyjwt.decode(
-                token,
-                decode_key,
-                algorithms=algorithms,
-                options={
-                    "verify_signature": True,
-                    "verify_exp": True,
-                    "verify_aud": False,  # manual check below
-                    "require": ["sub", "exp"],
-                },
-            )
-
-            # Flexible audience check: accept mcp:// legacy, exact base URL,
-            # base URL with trailing slash, or any path under base URL.
-            aud = payload.get("aud")
-            if aud is not None:
-                aud_list = [aud] if isinstance(aud, str) else aud
-
-                def _aud_ok(a: str) -> bool:
-                    return (
-                        a == settings.mcp_audience
-                        or a.rstrip("/") == base_url
-                        or a.startswith(base_url + "/")
-                    )
-
-                if not any(_aud_ok(a) for a in aud_list):
-                    logger.warning("verify_token: invalid audience %r (base=%r)", aud, base_url)
-                    return None
-
-            # Validate issuer if present
-            iss = payload.get("iss")
-            if iss and iss not in valid_issuers:
-                logger.warning("verify_token: invalid issuer %r", iss)
-                return None
-
-            user_id = int(payload["sub"])
-            scopes = payload.get("scope", "").split()
-            exp = payload.get("exp")
-
-            logger.info("verify_token: authenticated user_id=%d alg=%s", user_id, alg)
-            return AccessToken(
-                token=token,
-                client_id=str(user_id),
-                scopes=scopes,
-                expires_at=int(exp) if exp else None,
-            )
-
-        except pyjwt.ExpiredSignatureError:
-            logger.info("verify_token: token expired")
-            return None
-        except pyjwt.InvalidAudienceError:
-            logger.warning("verify_token: invalid audience")
-            return None
-        except (pyjwt.PyJWTError, ValueError, TypeError) as exc:
-            logger.warning(
-                "verify_token: validation failed (%s): %s",
-                type(exc).__name__,
-                exc,
-            )
+            claims = decode_mcp_token(token)
+        except AuthenticationError as exc:
+            logger.info("verify_token: token rejected (%s)", exc)
             return None
 
-    def _build_auth_info(self, request: Request):
-        """
-        Ensure WWW-Authenticate advertises /sse as protected resource metadata.
-        This keeps RFC 9728 resource discovery consistent with Claude's configured
-        MCP endpoint URL (https://.../sse).
-        """
-        info = super()._build_auth_info(request)
-        try:
-            base = self.base_url.rstrip("/")
-            info.resource_metadata_url = f"{base}/.well-known/oauth-protected-resource/sse"
-        except Exception:
-            pass
-        return info
-
-    async def get_jwks(self):
-        """Expose signing keys for RS256 verification by MCP clients."""
-        from src.oauth import get_jwks
-
-        return get_jwks()
+        user_id = int(claims["sub"])
+        scope = claims.get("scope", "")
+        scopes = scope.split() if isinstance(scope, str) else [str(s) for s in scope or []]
+        logger.debug("verify_token: authenticated user_id=%d", user_id)
+        return AccessToken(
+            token=token,
+            client_id=str(user_id),
+            scopes=scopes,
+            expires_at=int(claims["exp"]),
+            claims=claims,
+        )
 
 
 # Create the JWT verifier — protects the SSE endpoint so Claude/Cursor see
@@ -240,10 +149,17 @@ def log_tool(fn):
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         params = {k: v for k, v in bound.arguments.items() if k != "ctx"}
-        logger.info(f"[TOOL] {tool_name} INPUT: {_serialize(params)}")
+        # Titoli, note e descrizioni sono dati personali: a INFO solo il nome
+        # del tool e i parametri valorizzati, il contenuto completo a DEBUG.
+        logger.info(
+            "[TOOL] %s called with %s",
+            tool_name,
+            sorted(k for k, v in params.items() if v is not None),
+        )
+        logger.debug("[TOOL] %s INPUT: %s", tool_name, _serialize(params))
         try:
             result = await fn(*args, **kwargs)
-            logger.info(f"[TOOL] {tool_name} OUTPUT: {_serialize(result)}")
+            logger.debug("[TOOL] %s OUTPUT: %s", tool_name, _serialize(result))
             return result
         except Exception as e:
             logger.error(f"[TOOL] {tool_name} ERROR: {e}")
@@ -257,6 +173,15 @@ def log_tool(fn):
 # so Claude Code / Cursor trigger the OAuth 2.1 browser flow automatically.
 # ---------------------------------------------------------------------------
 
+@asynccontextmanager
+async def _server_lifespan(server: FastMCP):
+    """Close the shared HTTP client used to call the FastAPI backend on shutdown."""
+    try:
+        yield {}
+    finally:
+        await aclose_http_client()
+
+
 mcp = FastMCP(
     name=settings.mcp_server_name,
     version=settings.mcp_server_version,
@@ -269,6 +194,7 @@ mcp = FastMCP(
         "Usa i tool 'show_*' per visualizzare dati nell'app mobile, e i tool 'get_*' per elaborazione interna."
     ),
     auth=_jwt_verifier,
+    lifespan=_server_lifespan,
 )
 
 # NOTE:
@@ -286,6 +212,7 @@ from src.tools.categories import (
     get_my_categories,
     create_category,
     update_category,
+    delete_category,
     show_categories_to_user,
     show_category_details,
 )
@@ -294,6 +221,7 @@ from src.tools.tasks import (
     get_tasks,
     update_task,
     complete_task,
+    delete_task,
     get_task_stats,
     get_overdue_tasks,
     get_upcoming_tasks,
@@ -311,6 +239,7 @@ from src.tools.health import health_check
 mcp.tool()(log_tool(get_my_categories))
 mcp.tool()(log_tool(create_category))
 mcp.tool()(log_tool(update_category))
+mcp.tool()(log_tool(delete_category))
 mcp.tool()(log_tool(show_categories_to_user))
 mcp.tool()(log_tool(show_category_details))
 
@@ -318,6 +247,7 @@ mcp.tool()(log_tool(show_category_details))
 mcp.tool()(log_tool(get_tasks))
 mcp.tool()(log_tool(update_task))
 mcp.tool()(log_tool(complete_task))
+mcp.tool()(log_tool(delete_task))
 mcp.tool()(log_tool(get_task_stats))
 mcp.tool()(log_tool(get_overdue_tasks))
 mcp.tool()(log_tool(get_upcoming_tasks))
@@ -331,8 +261,8 @@ mcp.tool()(log_tool(update_note))
 mcp.tool()(log_tool(delete_note))
 mcp.tool()(log_tool(show_notes_to_user))
 
-# Register meta tools
-# mcp.tool()(log_tool(add_multiple_tasks))
+# Register meta tools (the backend chat/voice prompts use it for 2+ tasks)
+mcp.tool()(log_tool(add_multiple_tasks))
 
 # Register health check (no auth required)
 # mcp.tool()(log_tool(health_check))
